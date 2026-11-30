@@ -45,10 +45,12 @@ const (
 	CmdTCP = 1
 	CmdUDP = 2
 
-	cmdHasALPN = 0x80
-	maxALPNLen = 32
+	cmdHasALPN   = 0x80
+	cmdHasTarget = 0x40
+	maxALPNLen   = 32
+	maxTargetLen = 255
 	// 流头的最大长度
-	maxStreamHeader = 1 + 4 + 1 + 16 + 2 + 1 + maxALPNLen
+	maxStreamHeader = 1 + 4 + 1 + 16 + 2 + 1 + maxALPNLen + 1 + maxTargetLen
 
 	// 明文传输层(tcp/ws)下允许的时钟偏差;TLS 下鉴权绑定了会话导出密钥,不依赖时钟。
 	authWindow = 120 * time.Second
@@ -175,6 +177,7 @@ type StreamHeader struct {
 	RuleID uint32
 	Src    netip.AddrPort // 客户端真实地址(可能无效)
 	ALPN   string         // TLS 入站时与客户端协商出的应用层协议(可为空;超过 32 字节的不传递)
+	Target string         // 独立单端转发目标 host:port(仅 Standalone 隧道使用;面板托管出口忽略)
 }
 
 func appendStreamHeader(dst []byte, h StreamHeader) []byte {
@@ -182,9 +185,16 @@ func appendStreamHeader(dst []byte, h StreamHeader) []byte {
 	if len(alpn) > maxALPNLen {
 		alpn = ""
 	}
+	target := h.Target
+	if len(target) > maxTargetLen {
+		target = ""
+	}
 	cmd := h.Cmd
 	if alpn != "" {
 		cmd |= cmdHasALPN
+	}
+	if target != "" {
+		cmd |= cmdHasTarget
 	}
 	dst = append(dst, cmd)
 	dst = binary.BigEndian.AppendUint32(dst, h.RuleID)
@@ -206,16 +216,21 @@ func appendStreamHeader(dst []byte, h StreamHeader) []byte {
 		dst = append(dst, byte(len(alpn)))
 		dst = append(dst, alpn...)
 	}
+	if target != "" {
+		dst = append(dst, byte(len(target)))
+		dst = append(dst, target...)
+	}
 	return dst
 }
 
 func readStreamHeader(r io.Reader) (h StreamHeader, err error) {
-	var b [maxALPNLen]byte
+	var b [maxTargetLen]byte
 	if _, err = io.ReadFull(r, b[:6]); err != nil {
 		return
 	}
 	hasALPN := b[0]&cmdHasALPN != 0
-	h.Cmd = b[0] &^ cmdHasALPN
+	hasTarget := b[0]&cmdHasTarget != 0
+	h.Cmd = b[0] &^ (cmdHasALPN | cmdHasTarget)
 	h.RuleID = binary.BigEndian.Uint32(b[1:5])
 	if h.Cmd != CmdTCP && h.Cmd != CmdUDP {
 		return h, errors.New("隧道流命令无效")
@@ -249,6 +264,19 @@ func readStreamHeader(r io.Reader) (h StreamHeader, err error) {
 			return
 		}
 		h.ALPN = string(b[:n])
+	}
+	if hasTarget {
+		if _, err = io.ReadFull(r, b[:1]); err != nil {
+			return
+		}
+		n := int(b[0])
+		if n == 0 {
+			return h, errors.New("隧道流头无效")
+		}
+		if _, err = io.ReadFull(r, b[:n]); err != nil {
+			return
+		}
+		h.Target = string(b[:n])
 	}
 	return h, nil
 }

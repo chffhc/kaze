@@ -81,6 +81,16 @@ func TestFreshDatabase(t *testing.T) {
 	if n := scalar[int](t, db, `SELECT COUNT(*) FROM pragma_table_info('nodes') WHERE name='rev_port'`); n != 1 {
 		t.Fatal("nodes 表缺少 rev_port")
 	}
+	for _, tc := range []struct{ table, col string }{
+		{"users", "max_self_groups"},
+		{"plans", "max_self_groups"},
+		{"device_groups", "owner_id"},
+		{"rules", "standalone"},
+	} {
+		if n := scalar[int](t, db, `SELECT COUNT(*) FROM pragma_table_info('`+tc.table+`') WHERE name=?`, tc.col); n != 1 {
+			t.Fatalf("%s 表缺少 %s", tc.table, tc.col)
+		}
+	}
 	checkPortIndex(t, db)
 	db.Close()
 	// 再次打开:什么都不做
@@ -532,6 +542,20 @@ func TestForLegacyNode(t *testing.T) {
 	}
 	if _, _, sk := forLegacyNode(&proto.InboundConfig{Rules: []proto.Rule{{ID: 1}}}, nil, "1.0.0"); sk != nil {
 		t.Fatal("没有被跳过的规则时应返回 nil")
+	}
+	// 1.1.x 节点保留 1.1 功能,仅跳过 1.2 的独立单端规则
+	stIn := &proto.InboundConfig{
+		Rules: []proto.Rule{
+			{ID: 1, ListenPort: 443, TLS: &proto.TLSInbound{Mode: proto.TLSModeAlone}},
+			{ID: 2, ListenPort: 1005, OutGroup: standaloneTunnelKey(2), Targets: []string{"1.1.1.1:80"}},
+		},
+		Tunnels: map[int64]*proto.TunnelSpec{
+			standaloneTunnelKey(2): {GroupID: standaloneTunnelKey(2), Standalone: true, Transport: "tls"},
+		},
+	}
+	l11, _, sk11 := forLegacyNode(stIn, nil, "1.1.1")
+	if len(l11.Rules) != 1 || l11.Rules[0].ID != 1 || l11.Tunnels[standaloneTunnelKey(2)] != nil || !strings.Contains(sk11[2], "独立单端") {
+		t.Fatalf("1.1.1 节点裁剪独立单端规则失败: rules=%+v tunnels=%+v skipped=%+v", l11.Rules, l11.Tunnels, sk11)
 	}
 }
 

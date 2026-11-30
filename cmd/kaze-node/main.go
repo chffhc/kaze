@@ -35,6 +35,13 @@ func main() {
 	flag.StringVar(&o.Iface, "iface", env("KAZE_IFACE", ""), "探针统计的网卡,逗号分隔,默认自动选择")
 	flag.StringVar(&o.ConfigFile, "c", "", "独立模式:从本地 JSON 配置运行,不连接面板")
 	flag.BoolVar(&o.Insecure, "insecure", false, "连接面板时跳过 TLS 证书校验(仅调试用)")
+	allowPriv := env("KAZE_ALLOW_PRIVATE", "1") != "0"
+	flag.BoolVar(&o.Standalone, "standalone", env("KAZE_STANDALONE", "") == "1" || env("KAZE_STANDALONE", "") == "true", "独立单端模式:不连接面板,仅启动隧道服务端")
+	flag.StringVar(&o.StandaloneTransport, "transport", env("KAZE_TRANSPORT", "tls"), "独立单端传输层:tls / wss / http / ws / tcp")
+	flag.StringVar(&o.StandaloneKey, "key", env("KAZE_KEY", ""), "独立单端预共享密钥(64 位 hex,留空自动生成并保存)")
+	flag.StringVar(&o.StandalonePath, "path", env("KAZE_PATH", "/"), "独立单端 ws / wss / http 请求路径")
+	flag.StringVar(&o.StandaloneTarget, "target", env("KAZE_TARGET", ""), "独立单端固定转发目标(主机:端口);留空则按入口下发的目标转发")
+	flag.BoolVar(&o.StandaloneAllowPrivate, "allow-private", allowPriv, "独立单端允许转发到本机或内网目标")
 	flag.Parse()
 	if *ver {
 		fmt.Println("kaze-node", proto.Version)

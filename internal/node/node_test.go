@@ -3,7 +3,9 @@ package node
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -374,5 +376,121 @@ func TestRuleHotReload(t *testing.T) {
 	in.applyConfig(mk(r2, r3), false)
 	if e := in.in.ruleErrors(); e[3] == "" {
 		t.Fatal("端口被占用应上报规则错误")
+	}
+}
+
+func TestStandaloneEndToEnd(t *testing.T) {
+	target := echoServer(t)
+	key := tunnel.NewKey()
+	pin, err := tunnel.StandaloneCertPin(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stPort := freePort(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- Run(ctx, Options{
+			StateDir:               t.TempDir(),
+			Bind:                   "127.0.0.1",
+			TunnelPort:             stPort,
+			Standalone:             true,
+			StandaloneTransport:    tunnel.TransportTLS,
+			StandaloneKey:          key,
+			StandaloneAllowPrivate: true,
+		})
+	}()
+	t.Cleanup(func() {
+		cancel()
+		if e := <-errCh; e != nil {
+			t.Errorf("standalone Run: %v", e)
+		}
+	})
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		c, e := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", stPort), 100*time.Millisecond)
+		if e == nil {
+			c.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("standalone server did not listen on :%d", stPort)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Origin TLS + PROXY protocol target behind standalone node
+	cp, kp, _, _ := tunnel.GenerateCert("origin.test")
+	cert, _ := tunnel.ParseCert(cp, kp)
+	ppLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ppLn.Close()
+	go func() {
+		for {
+			c, err := ppLn.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				line, err := bufio.NewReader(c).ReadString('\n')
+				if err != nil {
+					return
+				}
+				tc := tls.Server(c, &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{"h2"}})
+				if err := tc.Handshake(); err != nil {
+					return
+				}
+				tc.Write([]byte(strings.TrimSpace(line) + "|alpn=" + tc.ConnectionState().NegotiatedProtocol + "\n"))
+			}()
+		}
+	}()
+
+	in := newTestAgent(t)
+	pPlain, pUOT, pTLS := freePort(t), freePort(t), freePort(t)
+	specPlain := &proto.TunnelSpec{
+		GroupID: -1000000001, Endpoints: []string{fmt.Sprintf("127.0.0.1:%d", stPort)},
+		Transport: tunnel.TransportTLS, Mux: true, Key: key, CertPin: pin, SNI: "localhost", Standalone: true,
+	}
+	specUOT := &proto.TunnelSpec{
+		GroupID: -1000000002, Endpoints: specPlain.Endpoints,
+		Transport: tunnel.TransportTLS, Mux: true, UDPOverTCP: true, Key: key, CertPin: pin, SNI: "localhost", Standalone: true,
+	}
+	in.applyConfig(&proto.NodeConfig{
+		Role: proto.RoleIn,
+		Inbound: &proto.InboundConfig{
+			AllowPrivate: true,
+			Tunnels:      map[int64]*proto.TunnelSpec{specPlain.GroupID: specPlain, specUOT.GroupID: specUOT},
+			Rules: []proto.Rule{
+				{ID: 1, UserID: 1, ListenPort: pPlain, Proto: "tcp+udp", OutGroup: specPlain.GroupID, Targets: []string{target}},
+				{ID: 2, UserID: 1, ListenPort: pUOT, Proto: "udp", OutGroup: specUOT.GroupID, Targets: []string{target}},
+				{
+					ID: 3, UserID: 1, ListenPort: pTLS, Proto: "tcp", OutGroup: specPlain.GroupID, Targets: []string{ppLn.Addr().String()},
+					ProxyProtocol: 1,
+					TLS:           &proto.TLSInbound{Mode: proto.TLSModeAlone, ALPN: []string{"h2"}},
+					OriginTLS:     &proto.OriginTLS{SNI: "origin.test", Verify: false},
+				},
+			},
+		},
+	}, false)
+
+	tcpEcho(t, fmt.Sprintf("127.0.0.1:%d", pPlain), 64*1024)
+	udpEcho(t, fmt.Sprintf("127.0.0.1:%d", pPlain))
+	udpEcho(t, fmt.Sprintf("127.0.0.1:%d", pUOT))
+
+	raw, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", pTLS), 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	tc := tls.Client(raw, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}})
+	if err := tc.Handshake(); err != nil {
+		t.Fatal(err)
+	}
+	line, err := bufio.NewReader(tc).ReadString('\n')
+	if err != nil || !strings.HasPrefix(line, "PROXY TCP4 ") || !strings.Contains(line, "alpn=h2") {
+		t.Fatalf("standalone TLS+PP+OriginTLS mismatch: %q err=%v", line, err)
 	}
 }

@@ -487,6 +487,15 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/rules/{id}/pause", s.auth(s.handleRulePause))
 	mux.HandleFunc("POST /api/rules/{id}/diag", s.auth(s.handleRuleDiag))
 
+	// 用户自备单端
+	mux.HandleFunc("GET /api/single-groups", s.auth(s.handleSingleGroups))
+	mux.HandleFunc("POST /api/single-groups", s.auth(s.handleSingleGroupCreate))
+	mux.HandleFunc("GET /api/single-groups/{id}", s.auth(s.handleSingleGroupDetails))
+	mux.HandleFunc("PUT /api/single-groups/{id}", s.auth(s.handleSingleGroupUpdate))
+	mux.HandleFunc("DELETE /api/single-groups/{id}", s.auth(s.handleSingleGroupDelete))
+	mux.HandleFunc("POST /api/single-groups/{id}/reset_token", s.auth(s.handleSingleGroupResetToken))
+	mux.HandleFunc("DELETE /api/single-groups/{id}/nodes/{nodeId}", s.auth(s.handleSingleNodeDelete))
+
 	// 商城
 	mux.HandleFunc("GET /api/plans", s.auth(s.handlePlans))
 	mux.HandleFunc("POST /api/plans/{id}/buy", s.auth(s.handleBuy))

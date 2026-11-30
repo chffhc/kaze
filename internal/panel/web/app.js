@@ -187,8 +187,10 @@ const RouteLine = {
     <span class="hop">{{ name(rule.in_group) }}<b>:{{ rule.listen_port }}</b><em v-if="rule.tls_mode">TLS</em></span>
     <template v-if="rule.tls_mode === 'parent'"><span class="wire"></span><span class="hop tgt">按 SNI 分给子规则</span></template>
     <template v-else>
-      <template v-if="rule.out_group"><span class="wire"></span>
-        <span class="hop">{{ name(rule.out_group) }}<em v-if="group(rule.out_group) && group(rule.out_group).type === 'chain'">{{ group(rule.out_group).chain_hops }} 跳</em></span></template>
+      <template v-if="rule.standalone && rule.standalone.endpoint"><span class="wire"></span>
+        <span class="hop">独立单端<em>{{ rule.standalone.transport }}</em></span></template>
+      <template v-else-if="rule.out_group"><span class="wire"></span>
+        <span class="hop">{{ name(rule.out_group) }}<em v-if="group(rule.out_group) && group(rule.out_group).owner_id">自备</em><em v-else-if="group(rule.out_group) && group(rule.out_group).type === 'chain'">{{ group(rule.out_group).chain_hops }} 跳</em></span></template>
       <span class="wire"></span>
       <span class="hop tgt">{{ rule.targets[0] }}<em v-if="rule.targets.length > 1">等 {{ rule.targets.length }} 个</em><em v-if="rule.tls.origin_tls">TLS</em></span>
     </template>
@@ -275,7 +277,7 @@ const OverviewPage = {
         </div>
         <dl class="facts" style="margin:0">
           <div class="fact"><dt>余额</dt><dd>{{ fmt.money(u.balance) }}</dd></div>
-          <div class="fact"><dt>转发规则</dt><dd>{{ u.rule_count }}<small v-if="u.role !== 'admin'"> / {{ u.max_rules }} 条</small></dd></div>
+          <div class="fact"><dt>规则 / 自备单端</dt><dd>{{ u.rule_count }}<small v-if="u.role !== 'admin'"> / {{ u.max_rules }} 条</small><small v-if="u.role !== 'admin'"> · 单端 {{ u.self_group_count || 0 }}/{{ u.max_self_groups || 0 }}</small></dd></div>
           <div class="fact"><dt>限速</dt><dd>{{ u.speed_limit || '不限' }}<small v-if="u.speed_limit"> Mbps</small></dd></div>
           <div class="fact"><dt>连接数 / IP 数</dt><dd>{{ u.conn_limit || '不限' }}<small> / {{ u.ip_limit || '不限' }}</small></dd></div>
         </dl>
@@ -295,10 +297,32 @@ const OverviewPage = {
 };
 
 // ---- 转发规则 ----
+const tlsFingerprints = ['chrome', 'firefox', 'safari', 'ios', 'edge', 'qq'];
+function randHexKey() {
+  const b = new Uint8Array(32);
+  crypto.getRandomValues(b);
+  return Array.from(b, x => x.toString(16).padStart(2, '0')).join('');
+}
+function blankStandalone() {
+  return { endpoint: '', transport: 'tls', key: '', has_key: false, mux: true, mux_conns: 4, udp_over_tcp: false, sni: '', host: '', path: '/', fingerprint: '', cert_verify: '' };
+}
+function buildStandaloneCmd(o) {
+  const origin = location.origin;
+  const parts = ["bash <(curl -fsSL '" + origin + "/install.sh') -u '" + origin + "' --standalone"];
+  const port = o.port || (o.endpoint && o.endpoint.includes(':') ? o.endpoint.split(':').pop() : '');
+  if (port && /^\d+$/.test(String(port))) parts.push('--port', String(port));
+  if (o.transport && o.transport !== 'tls') parts.push('--transport', o.transport);
+  if (o.key) parts.push('--key', o.key);
+  if (o.path && o.path !== '/' && ['ws', 'wss', 'http'].includes(o.transport)) parts.push('--path', o.path);
+  if (o.target) parts.push('--target', o.target);
+  if (o.allow_private === false) parts.push('--no-private');
+  return parts.join(' ');
+}
 function blankRule() {
   return { id: 0, name: '', in_group: 0, out_group: 0, listen_port: '', proto: 'tcp+udp', targetsText: '', lb: 'round_robin',
     proxy_protocol: 0, speed_limit: 0, conn_limit: 0, ip_limit: 0,
-    tls_mode: '', sniText: '', alpnText: '', cert_pem: '', key_pem: '', has_key: false, origin_tls: false, origin_sni: '', origin_verify: false };
+    tls_mode: '', sniText: '', alpnText: '', cert_pem: '', key_pem: '', has_key: false, origin_tls: false, origin_sni: '', origin_verify: false,
+    standalone: blankStandalone() };
 }
 const csv = s => String(s || '').split(/[\s,]+/).map(x => x.trim()).filter(Boolean);
 const tlsModeText = { '': '普通转发', tls: 'TLS 入站(独占一个端口)', child: 'TLS 子规则(共享端口,按 SNI 分流)', parent: '共享 TLS 端口(供子规则挂载)' };
@@ -313,22 +337,46 @@ const RulesPage = {
     const inGroups = computed(() => groups.value.filter(g => g.type === 'in'));
     const outGroups = computed(() => groups.value.filter(g => g.type === 'out' || g.type === 'chain'));
     const load = () => run(async () => { rules.value = await api('GET', '/api/rules' + (props.all ? '?all=1' : '')); });
-    const loadGroups = () => run(async () => { groups.value = await api('GET', '/api/groups'); });
+    const loadGroups = () => run(async () => { groups.value = await api('GET', '/api/groups' + (props.all ? '?all=1' : '')); });
     onMounted(loadGroups);
     poll(load, 10000);
 
-    // 某个入口组下可选的出口(受"限制出口"与直出策略约束)
-    function outsFor(inId) {
+    const canSelfSingle = inId => {
       const g = gmap.value[inId];
-      if (!g) return [];
-      if (g.direct_mode === 2) return [];
-      const allow = g.allowed_out || [];
-      return outGroups.value.filter(o => !allow.length || allow.includes(o.id));
+      if (!g || g.direct_mode === 2) return false;
+      return isAdmin.value || (g.self_out_policy !== 1 && (store.user.max_self_groups || 0) > 0);
+    };
+    const canOfficialOut = inId => {
+      const g = gmap.value[inId];
+      if (!g || g.direct_mode === 2) return false;
+      return isAdmin.value || g.self_out_policy !== 2;
+    };
+    function officialOutsFor(inId) {
+      if (!canOfficialOut(inId)) return [];
+      const g = gmap.value[inId];
+      const allow = (g && g.allowed_out) || [];
+      return outGroups.value.filter(o => !o.owner_id && (!allow.length || allow.includes(o.id)));
     }
-    const canDirect = inId => { const g = gmap.value[inId]; return !g || g.direct_mode !== 1 || isAdmin.value; };
+    function selfOutsFor(inId) {
+      if (!canSelfSingle(inId)) return [];
+      return outGroups.value.filter(o => o.owner_id === store.user.id);
+    }
+    const canDirect = inId => {
+      const g = gmap.value[inId];
+      return !g || isAdmin.value || (g.direct_mode !== 1 && g.self_out_policy !== 2);
+    };
     const host = r => { const g = gmap.value[r.in_group]; return g && g.hosts && g.hosts.length ? g.hosts[0] : ''; };
     const entry = r => host(r) ? host(r) + ':' + r.listen_port : '';
-    const outLabel = g => g.name + '(' + g.ratio + 'x,' + g.transport + ')';
+    const outLabel = (g, inId) => {
+      if (g.owner_id) {
+        const ig = gmap.value[inId];
+        const extra = [];
+        if (g.use_reverse) extra.push(ig && !ig.allow_self_reverse ? '反向未开启' : '反向');
+        if (g.within_quota === false) extra.push('超额停用');
+        return g.name + '(0x 自备,' + g.transport + (extra.length ? ',' + extra.join(' · ') : '') + ')';
+      }
+      return g.name + '(' + g.ratio + 'x,' + g.transport + ')';
+    };
 
     // 某个入口组下可选的入站方式:受入口组的 TLS 入站策略约束,管理员不受限
     function modesFor(inId) {
@@ -348,9 +396,14 @@ const RulesPage = {
       const modes = modesFor(f.in_group);
       if (!modes.includes(f.tls_mode)) f.tls_mode = modes.length ? modes[0] : '';
       if (f.tls_mode === 'child' && g && !g.tls_ports.find(p => p.port === Number(f.listen_port))) f.listen_port = g.tls_ports.length ? g.tls_ports[0].port : '';
-      const outs = outsFor(f.in_group);
-      if (f.out_group && !outs.find(o => o.id === f.out_group)) f.out_group = 0;
-      if (!f.out_group && !canDirect(f.in_group)) f.out_group = outs.length ? outs[0].id : 0;
+      const selfOuts = selfOutsFor(f.in_group), offOuts = officialOutsFor(f.in_group);
+      if (f.out_group === -1 && !canSelfSingle(f.in_group)) f.out_group = 0;
+      if (f.out_group > 0 && !selfOuts.find(o => o.id === f.out_group) && !offOuts.find(o => o.id === f.out_group)) f.out_group = 0;
+      if (f.out_group === 0 && !canDirect(f.in_group)) {
+        if (selfOuts.length) f.out_group = selfOuts[0].id;
+        else if (offOuts.length) f.out_group = offOuts[0].id;
+        else if (canSelfSingle(f.in_group)) f.out_group = -1;
+      }
     }
     function onModeChange(prev) {
       const f = form.value;
@@ -362,23 +415,35 @@ const RulesPage = {
     function openNew() {
       const f = blankRule();
       if (inGroups.value.length) f.in_group = inGroups.value[0].id;
+      f.standalone.key = randHexKey();
       form.value = f;
       settle();
     }
     function openEdit(r) {
-      form.value = Object.assign(blankRule(), r, {
+      const f = Object.assign(blankRule(), r, {
         targetsText: r.targets.join('\n'), listen_port: r.listen_port,
         sniText: r.tls.sni.join(', '), alpnText: r.tls.alpn.join(', '), cert_pem: r.tls.cert_pem || '', key_pem: '', has_key: !!r.tls.has_key,
         origin_tls: r.tls.origin_tls, origin_sni: r.tls.origin_sni || '', origin_verify: r.tls.origin_verify,
+        standalone: Object.assign(blankStandalone(), r.standalone || {}),
       });
+      if (r.standalone && r.standalone.endpoint) f.out_group = -1;
+      form.value = f;
+    }
+    function standalonePayload(st) {
+      return {
+        endpoint: st.endpoint, transport: st.transport, key: st.key, mux: !!st.mux, mux_conns: Number(st.mux_conns) || 4,
+        udp_over_tcp: !!st.udp_over_tcp, sni: st.sni, host: st.host, path: st.path || '/', fingerprint: st.fingerprint, cert_verify: st.cert_verify,
+      };
     }
     async function save() {
       const f = form.value;
-      const body = { name: f.name, in_group: f.in_group, out_group: f.out_group, listen_port: Number(f.listen_port) || 0, proto: f.proto,
+      const isSt = f.tls_mode !== 'parent' && f.out_group === -1;
+      const body = { name: f.name, in_group: f.in_group, out_group: isSt ? 0 : f.out_group, listen_port: Number(f.listen_port) || 0, proto: f.proto,
         targets: lines(f.targetsText), lb: f.lb, proxy_protocol: Number(f.proxy_protocol), speed_limit: Number(f.speed_limit) || 0,
         conn_limit: Number(f.conn_limit) || 0, ip_limit: Number(f.ip_limit) || 0, tls_mode: f.tls_mode,
         tls: { sni: csv(f.sniText), alpn: csv(f.alpnText), cert_pem: f.cert_pem, key_pem: f.key_pem,
-          origin_tls: f.origin_tls, origin_sni: f.origin_sni, origin_verify: f.origin_verify } };
+          origin_tls: f.origin_tls, origin_sni: f.origin_sni, origin_verify: f.origin_verify },
+        standalone: isSt ? standalonePayload(f.standalone) : null };
       const ok = await run(() => f.id ? api('PUT', '/api/rules/' + f.id, body) : api('POST', '/api/rules', body), f.id ? '规则已保存' : '规则已创建');
       if (ok) { form.value = null; load(); loadGroups(); if (!props.all) refreshUser().catch(() => {}); }
     }
@@ -395,14 +460,30 @@ const RulesPage = {
       const res = await run(() => api('POST', '/api/rules/' + r.id + '/diag'));
       if (diag.value && diag.value.rule === r) diag.value.hops = res ? res.hops : [];
     }
-    function openBatch() { batch.value = { in_group: inGroups.value.length ? inGroups.value[0].id : 0, out_group: 0, proto: 'tcp+udp', text: '' }; }
+    function openBatch() {
+      const inId = inGroups.value.length ? inGroups.value[0].id : 0;
+      const b = { in_group: inId, out_group: 0, proto: 'tcp+udp', text: '', standalone: blankStandalone() };
+      b.standalone.key = randHexKey();
+      if (inId && !canDirect(inId)) {
+        const s = selfOutsFor(inId), o = officialOutsFor(inId);
+        if (s.length) b.out_group = s[0].id;
+        else if (o.length) b.out_group = o[0].id;
+        else if (canSelfSingle(inId)) b.out_group = -1;
+      }
+      batch.value = b;
+    }
     async function saveBatch() {
-      const res = await run(() => api('POST', '/api/rules/batch', batch.value));
+      const b = batch.value;
+      const isSt = b.out_group === -1;
+      const body = { in_group: b.in_group, out_group: isSt ? 0 : b.out_group, proto: b.proto, text: b.text,
+        standalone: isSt ? standalonePayload(b.standalone) : null };
+      const res = await run(() => api('POST', '/api/rules/batch', body));
       if (res) { toast('已导入 ' + res.created + ' 条规则'); batch.value = null; load(); refreshUser().catch(() => {}); }
     }
     const kind = r => r.tls_mode === 'parent' ? '共享 TLS 端口' : r.tls_mode ? 'TLS 入站' : r.proto.toUpperCase();
-    return { rules, groups, gmap, inGroups, outGroups, form, batch, diag, outsFor, canDirect, entry, outLabel, modesFor, settle, onModeChange,
-      openNew, openEdit, save, togglePause, remove, runDiag, openBatch, saveBatch, kind, fmt, statusText, statusTag, lbText, tlsModeText, copyText, store };
+    const usesTLS = tr => tr === 'tls' || tr === 'wss';
+    return { rules, groups, gmap, inGroups, outGroups, form, batch, diag, canSelfSingle, officialOutsFor, selfOutsFor, canDirect, entry, outLabel, modesFor, settle, onModeChange,
+      openNew, openEdit, save, togglePause, remove, runDiag, openBatch, saveBatch, kind, usesTLS, tlsFingerprints, randHexKey, buildStandaloneCmd, fmt, statusText, statusTag, lbText, tlsModeText, copyText, store };
   },
   template: `
   <div>
@@ -466,10 +547,57 @@ const RulesPage = {
           <div class="field" v-if="form.tls_mode !== 'parent'"><label>出口</label>
             <select v-model.number="form.out_group">
               <option v-if="canDirect(form.in_group)" :value="0">直接转发(不经出口)</option>
-              <option v-for="g in outsFor(form.in_group)" :key="g.id" :value="g.id">{{ outLabel(g) }}</option>
+              <option v-if="canSelfSingle(form.in_group)" :value="-1">独立单端(直填地址与密钥)</option>
+              <optgroup v-if="selfOutsFor(form.in_group).length" label="我的自备单端">
+                <option v-for="g in selfOutsFor(form.in_group)" :key="g.id" :value="g.id">{{ outLabel(g, form.in_group) }}</option>
+              </optgroup>
+              <optgroup v-if="officialOutsFor(form.in_group).length" label="公共出口线路">
+                <option v-for="g in officialOutsFor(form.in_group)" :key="g.id" :value="g.id">{{ outLabel(g, form.in_group) }}</option>
+              </optgroup>
             </select>
-            <div class="hint">计费倍率为入口与出口之和</div></div>
+            <div class="hint">{{ form.out_group === -1 ? '不接入面板的落地机器,仅按入口倍率计费' : '计费倍率为入口与出口之和(自备单端为 0x)' }}</div></div>
         </div>
+
+        <template v-if="form.tls_mode !== 'parent' && form.out_group === -1">
+          <div style="border:1px solid var(--line);border-radius:8px;padding:14px 14px 2px;margin-bottom:14px;background:#f8fbfb">
+            <div class="grid2">
+              <div class="field"><label>单端节点地址 (主机:端口)</label>
+                <input type="text" v-model.trim="form.standalone.endpoint" required placeholder="1.2.3.4:8443"></div>
+              <div class="field"><label>隧道传输层</label>
+                <select v-model="form.standalone.transport">
+                  <option value="tls">TLS(推荐)</option><option value="wss">WebSocket + TLS</option>
+                  <option value="http">HTTP 伪装</option><option value="ws">WebSocket</option><option value="tcp">TCP(仅专线)</option>
+                </select></div>
+            </div>
+            <div class="field"><label>预共享密钥 (64 位 hex)</label>
+              <div style="display:flex;gap:8px">
+                <input type="text" class="num" v-model.trim="form.standalone.key" :required="!form.standalone.has_key" :placeholder="form.standalone.has_key ? '已保存,留空则不修改' : '点击右侧生成或粘贴对端密钥'">
+                <button type="button" class="btn" @click="form.standalone.key = randHexKey()">随机生成</button>
+                <button type="button" class="btn" v-if="form.standalone.key" @click="copyText(buildStandaloneCmd(form.standalone))">复制部署命令</button>
+              </div>
+              <div class="hint" v-if="form.standalone.key">在落地 VPS 运行 <code>install.sh --standalone</code> 或 <code>kaze-node -standalone</code> 并使用同一个密钥与端口。</div>
+            </div>
+            <details class="more">
+              <summary>独立单端高级选项(复用、TLS 指纹、证书校验)</summary>
+              <div class="grid2">
+                <label class="check" style="margin-top:6px"><input type="checkbox" v-model="form.standalone.mux" :disabled="['ws','wss'].includes(form.standalone.transport)">多路复用</label>
+                <label class="check" style="margin-top:6px"><input type="checkbox" v-model="form.standalone.udp_over_tcp">UDP 走隧道 (UDP over TCP)</label>
+              </div>
+              <div class="grid3">
+                <div class="field"><label>复用连接数</label><input type="number" min="1" max="32" v-model="form.standalone.mux_conns"></div>
+                <div class="field"><label>TLS 握手指纹</label><select v-model="form.standalone.fingerprint" :disabled="!usesTLS(form.standalone.transport)">
+                  <option value="">默认</option><option v-for="fp in tlsFingerprints" :key="fp" :value="fp">{{ fp }}</option></select></div>
+                <div class="field"><label>TLS SNI</label><input type="text" v-model.trim="form.standalone.sni" placeholder="自动" :disabled="!usesTLS(form.standalone.transport)"></div>
+              </div>
+              <div class="grid2" v-if="['ws','wss','http'].includes(form.standalone.transport)">
+                <div class="field"><label>Host 头</label><input type="text" v-model.trim="form.standalone.host" placeholder="留空用单端地址"></div>
+                <div class="field"><label>请求路径</label><input type="text" v-model.trim="form.standalone.path" placeholder="/"></div>
+              </div>
+              <div class="field" v-if="usesTLS(form.standalone.transport)"><label>对端证书校验</label>
+                <input type="text" v-model.trim="form.standalone.cert_verify" placeholder="留空则按密钥自动派生并固定校验(推荐); 经 CDN 填 ca; 或填 64 位 sha256 指纹"></div>
+            </details>
+          </div>
+        </template>
 
         <template v-if="form.tls_mode === 'tls' || form.tls_mode === 'child'">
           <div class="grid2">
@@ -523,7 +651,18 @@ const RulesPage = {
     <modal v-if="batch" title="批量导入规则" @close="batch = null">
       <div class="grid2">
         <div class="field"><label>入口</label><select v-model.number="batch.in_group"><option v-for="g in inGroups" :key="g.id" :value="g.id">{{ g.name }}</option></select></div>
-        <div class="field"><label>出口</label><select v-model.number="batch.out_group"><option :value="0">直接转发(不经出口)</option><option v-for="g in outsFor(batch.in_group)" :key="g.id" :value="g.id">{{ g.name }}</option></select></div>
+        <div class="field"><label>出口</label><select v-model.number="batch.out_group">
+          <option v-if="canDirect(batch.in_group)" :value="0">直接转发(不经出口)</option>
+          <option v-if="canSelfSingle(batch.in_group)" :value="-1">独立单端(直填地址与密钥)</option>
+          <optgroup v-if="selfOutsFor(batch.in_group).length" label="我的自备单端"><option v-for="g in selfOutsFor(batch.in_group)" :key="g.id" :value="g.id">{{ g.name }}</option></optgroup>
+          <optgroup v-if="officialOutsFor(batch.in_group).length" label="公共出口线路"><option v-for="g in officialOutsFor(batch.in_group)" :key="g.id" :value="g.id">{{ g.name }}</option></optgroup>
+        </select></div>
+      </div>
+      <div class="grid2" v-if="batch.out_group === -1">
+        <div class="field"><label>独立单端地址</label><input type="text" v-model.trim="batch.standalone.endpoint" placeholder="1.2.3.4:8443"></div>
+        <div class="field"><label>传输层 / 密钥</label>
+          <div style="display:flex;gap:6px"><select style="width:110px" v-model="batch.standalone.transport"><option value="tls">tls</option><option value="wss">wss</option><option value="http">http</option><option value="ws">ws</option><option value="tcp">tcp</option></select>
+            <input type="text" class="num" v-model.trim="batch.standalone.key" placeholder="64位密钥"></div></div>
       </div>
       <div class="field"><label>规则列表</label>
         <textarea class="code" rows="8" v-model="batch.text" placeholder="名称#监听端口#目标地址#目标端口&#10;游戏服##203.0.113.8#25565"></textarea>
@@ -640,13 +779,14 @@ const ShopPage = {
       <div class="empty" v-if="!plans.length"><b>暂时没有在售套餐</b>请联系管理员开通。</div>
       <div class="scroll-x" v-else>
         <table>
-          <thead><tr><th>套餐</th><th class="r">流量</th><th class="r">时长</th><th class="r">规则数</th><th class="r">限速</th><th class="r">价格</th><th></th></tr></thead>
+          <thead><tr><th>套餐</th><th class="r">流量</th><th class="r">时长</th><th class="r">规则数</th><th class="r">自备单端</th><th class="r">限速</th><th class="r">价格</th><th></th></tr></thead>
           <tbody>
             <tr v-for="p in plans" :key="p.id">
               <td><div class="plan-name">{{ p.name }} <span class="tag ok" v-if="store.user.plan_id === p.id">使用中</span></div><div class="sub" v-if="p.description">{{ p.description }}</div></td>
               <td class="r num">{{ fmt.bytes(p.traffic) }}</td>
               <td class="r num">{{ p.days ? p.days + ' 天' : '不限期' }}</td>
               <td class="r num">{{ p.max_rules }}</td>
+              <td class="r num">{{ p.max_self_groups ? p.max_self_groups + ' 个' : '不支持' }}</td>
               <td class="r num">{{ fmt.limit(p.speed_limit, 'Mbps') }}</td>
               <td class="r"><span class="price">{{ fmt.money(p.price) }}</span></td>
               <td class="ops"><button class="btn sm primary" @click="buy(p)">{{ store.user.plan_id === p.id ? '续费' : '购买' }}</button></td>
@@ -675,6 +815,213 @@ const ShopPage = {
       <div class="field"><label>支付方式</label><select v-model="recharge.method"><option v-for="t in store.site.pay_types" :key="t" :value="t">{{ payName[t] || t }}</option></select></div>
       <p class="sub">点击后会跳转到支付页面,支付完成后余额自动到账。</p>
       <template #foot><button class="btn" @click="recharge = null">取消</button><button class="btn primary" @click="pay">去支付</button></template>
+    </modal>
+  </div>`,
+};
+
+// ---- 我的单端(模式一:自备单端设备组;模式二:独立单端命令生成)----
+function blankSingleGroup() {
+  return {
+    id: 0, name: '', note: '', advanced: false, json: '',
+    config: {
+      transport: 'tls', mux: true, mux_conns: 4, tunnel_port: 0, connect_host: '', connect_port: 0,
+      sni: '', ws_host: '', ws_path: '/', cdn: false, cdn_tls: true, udp_over_tcp: false,
+      fingerprint: '', allow_private: true, use_reverse: false, max_fail: 3, fail_timeout: 30,
+    },
+  };
+}
+
+const SingleEndPage = {
+  setup() {
+    const data = ref(null), form = ref(null), install = ref(null);
+    const stGen = reactive({ port: 8443, transport: 'tls', key: randHexKey(), path: '/', target: '', allow_private: true });
+    const load = () => run(async () => { data.value = await api('GET', '/api/single-groups'); });
+    poll(load, 8000);
+    const usesTLS = c => c.cdn ? c.cdn_tls : (c.transport === 'tls' || c.transport === 'wss');
+    const forcedMux = c => c.cdn || c.transport === 'ws' || c.transport === 'wss';
+    const nodeAddr = n => n.tunnel_port ? ((n.connect_host || n.ip) + ':' + n.tunnel_port) : '-';
+    const stInstallCmd = computed(() => buildStandaloneCmd(stGen));
+    const stCliCmd = computed(() => {
+      const p = ['./kaze-node -standalone', '-port', String(Number(stGen.port) || 0), '-transport', stGen.transport];
+      if (stGen.key) p.push('-key', stGen.key);
+      if (stGen.path && stGen.path !== '/' && ['ws', 'wss', 'http'].includes(stGen.transport)) p.push('-path', stGen.path);
+      if (stGen.target) p.push('-target', stGen.target);
+      if (!stGen.allow_private) p.push('-allow-private=false');
+      return p.join(' ');
+    });
+    const details = g => run(() => api('GET', '/api/single-groups/' + g.id));
+    async function showInstall(g) { install.value = await details(g); }
+    async function open(g) {
+      if (g) { g = await details(g); if (!g) return; }
+      const f = blankSingleGroup();
+      if (g) {
+        f.id = g.id; f.name = g.name; f.note = g.note || '';
+        f.config = Object.assign(f.config, JSON.parse(JSON.stringify(g.config)));
+      }
+      form.value = f;
+    }
+    function toggleAdvanced() {
+      const f = form.value;
+      if (!f.advanced) { f.json = JSON.stringify(f.config, null, 2); f.advanced = true; return; }
+      try { f.config = Object.assign(blankSingleGroup().config, JSON.parse(f.json)); } catch (e) { toast('JSON 格式有误: ' + e.message, true); return; }
+      f.advanced = false;
+    }
+    async function save() {
+      const f = form.value;
+      let cfg;
+      if (f.advanced) { try { cfg = JSON.parse(f.json); } catch (e) { toast('JSON 格式有误: ' + e.message, true); return; } }
+      else {
+        cfg = Object.assign({}, f.config);
+        for (const k of ['mux_conns', 'tunnel_port', 'connect_port', 'max_fail', 'fail_timeout']) cfg[k] = Number(cfg[k]) || 0;
+      }
+      const res = await run(() => f.id ? api('PUT', '/api/single-groups/' + f.id, { name: f.name, note: f.note, config: cfg })
+        : api('POST', '/api/single-groups', { name: f.name, note: f.note, config: cfg }), f.id ? '自备单端组已保存' : null);
+      if (!res) return;
+      form.value = null;
+      await load();
+      refreshUser().catch(() => {});
+      if (!f.id) install.value = res;
+    }
+    async function remove(g) {
+      if (!confirm('删除自备单端组"' + g.name + '"?已对接机器会断开连接。')) return;
+      try { await api('DELETE', '/api/single-groups/' + g.id); }
+      catch (e) {
+        if (e.status !== 409) { toast(e.message, true); return; }
+        if (!confirm(e.message + '。继续删除?')) return;
+        if (!await run(() => api('DELETE', '/api/single-groups/' + g.id + '?force=1'))) return;
+      }
+      toast('自备单端组已删除'); load(); refreshUser().catch(() => {});
+    }
+    async function resetToken() {
+      if (!confirm('重置后已对接机器会断开,需要重新运行对接命令。继续?')) return;
+      const r = await run(() => api('POST', '/api/single-groups/' + install.value.id + '/reset_token'), '令牌已重置');
+      if (r) { install.value = Object.assign({}, install.value, r); load(); }
+    }
+    async function removeNode(g, n) {
+      if (!confirm('移除离线机器"' + (n.hostname || n.uid) + '"?')) return;
+      if (await run(() => api('DELETE', '/api/single-groups/' + g.id + '/nodes/' + n.id), '已移除')) load();
+    }
+    return { data, form, install, stGen, stInstallCmd, stCliCmd, tlsFingerprints, usesTLS, forcedMux, nodeAddr, showInstall, open, toggleAdvanced, save, remove, resetToken, removeNode, randHexKey, copyText, fmt };
+  },
+  template: `
+  <div v-if="data">
+    <div class="page-head">
+      <div><h1>我的单端</h1>
+        <p class="sub" v-if="!data.is_admin">已建自备单端组 {{ data.self_group_count }} / {{ data.max_self_groups }} 个 · 自备单端出口固定 0x 倍率(仅按入口倍率计费)</p>
+        <p class="sub" v-else>管理个人单端设备组(0x 倍率)或生成独立单端部署命令</p></div>
+      <div class="actions"><button class="btn primary" :disabled="!data.active || (!data.is_admin && data.self_group_count >= data.max_self_groups)" @click="open(null)">新建自备单端组</button></div>
+    </div>
+
+    <div class="notice" v-if="!data.is_admin && data.max_self_groups === 0">当前套餐未开通单端权限(自备单端上限为 0)。请在 <a href="#/shop">商城</a> 升级支持单端的套餐,或联系管理员调整额度。</div>
+
+    <div class="panel">
+      <div class="panel-head"><h2>自备单端设备组(模式一 · 面板托管)</h2><span class="sub">适合需要多机器负载均衡、在线探针或 NAT 反向连入的场景</span></div>
+      <div class="empty" v-if="!data.groups.length"><b>还没有自备单端设备组</b>点击右上角创建一个单端组并把你自己的落地 VPS 接入即可使用。</div>
+      <div v-else>
+        <div class="scroll-x">
+          <table>
+            <thead><tr><th>名称</th><th>状态</th><th class="r">规则</th><th>隧道设置</th><th>操作</th></tr></thead>
+            <tbody>
+              <template v-for="g in data.groups" :key="g.id">
+                <tr>
+                  <td><b>{{ g.name }}</b> <span class="tag warn" v-if="!g.within_quota">超出套餐上限</span>
+                    <div class="sub" v-if="g.note">{{ g.note }}</div></td>
+                  <td><span class="dot" :class="g.online ? 'on' : 'off'"></span><span class="num">{{ g.online }} / {{ g.node_count }}</span> 在线</td>
+                  <td class="r num">{{ g.rule_count }}</td>
+                  <td>{{ g.config.cdn ? 'ws 经 CDN' : g.config.transport }}<span class="sub">{{ g.config.mux ? ',复用' : '' }}{{ g.config.use_reverse ? ',NAT 反向连入' : '' }}{{ g.config.allow_private ? ',允许本机回环' : '' }}</span></td>
+                  <td class="ops"><button class="link" @click="showInstall(g)">对接</button><button class="link" @click="open(g)">编辑</button><button class="link danger" @click="remove(g)">删除</button></td>
+                </tr>
+                <tr v-if="g.nodes && g.nodes.length" style="background:#fafcfc">
+                  <td colspan="5" style="padding:8px 18px">
+                    <div v-for="n in g.nodes" :key="n.id" style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:4px 0;font-size:13px">
+                      <div><span class="dot" :class="n.online ? 'on' : 'off'"></span><b>{{ n.hostname || n.uid }}</b>
+                        <span class="num dim"> {{ n.ip }}</span> <span class="num">→ {{ nodeAddr(n) }}</span>
+                        <span class="tag" :class="n.metrics.rev_up < n.metrics.rev_total ? 'warn' : 'ok'" v-if="n.online && n.metrics && n.metrics.rev_total" style="margin-left:6px">反向 {{ n.metrics.rev_up || 0 }}/{{ n.metrics.rev_total }}</span>
+                        <span class="tag warn" v-if="n.outdated" style="margin-left:6px">需升级节点</span>
+                        <span class="rule-err" v-if="n.error">{{ n.error }}</span></div>
+                      <div><span class="dim" style="margin-right:10px">{{ n.online ? '在线' : '离线 ' + fmt.time(n.last_seen) }}</span>
+                        <button class="link danger" v-if="!n.online" @click="removeNode(g, n)">移除</button></div>
+                    </div>
+                  </td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head"><h2>独立单端部署助手(模式二 · 不接入面板)</h2><span class="sub">落地机无需连回面板,建规则时把出口选成"独立单端"并填这里生成的地址与密钥</span></div>
+      <div class="panel-body">
+        <div class="grid3">
+          <div class="field"><label>隧道监听端口</label><input type="number" min="1" max="65535" v-model="stGen.port"></div>
+          <div class="field"><label>隧道传输层</label><select v-model="stGen.transport"><option value="tls">TLS(推荐)</option><option value="wss">WebSocket + TLS</option><option value="http">HTTP 伪装</option><option value="ws">WebSocket</option><option value="tcp">TCP(专线)</option></select></div>
+          <div class="field" v-if="['ws','wss','http'].includes(stGen.transport)"><label>请求路径</label><input type="text" v-model.trim="stGen.path" placeholder="/"></div>
+          <div class="field" v-else><label>固定目标(可选)</label><input type="text" v-model.trim="stGen.target" placeholder="留空则按面板规则目标转发"></div>
+        </div>
+        <div class="field"><label>预共享密钥</label>
+          <div style="display:flex;gap:8px"><input type="text" class="num" v-model.trim="stGen.key"><button type="button" class="btn" @click="stGen.key = randHexKey()">换一个密钥</button></div></div>
+        <label class="check"><input type="checkbox" v-model="stGen.allow_private">允许独立单端转发到本机或内网端口(如 127.0.0.1:443)</label>
+        <div class="field"><label>Linux 一键安装为 systemd 服务</label>
+          <pre class="cmd">{{ stInstallCmd }}</pre>
+          <div style="margin-top:8px"><button type="button" class="btn sm primary" @click="copyText(stInstallCmd)">复制一键安装命令</button></div></div>
+        <div class="field" style="margin-bottom:0"><label>直接运行命令(前台或自管进程)</label>
+          <pre class="cmd">{{ stCliCmd }}</pre>
+          <div style="margin-top:8px"><button type="button" class="btn sm" @click="copyText(stCliCmd)">复制运行命令</button></div></div>
+      </div>
+    </div>
+
+    <modal v-if="install" :title="'对接我的机器到 ' + install.name" wide @close="install = null">
+      <p style="margin-bottom:10px">在你的落地 Linux VPS 上以 root 运行下面的命令:</p>
+      <pre class="cmd">{{ install.install_cmd }}</pre>
+      <p class="sub" style="margin-top:10px">如需指定固定隧道端口或内网连接 IP,可在命令末尾追加 <code>--port 端口</code> 或 <code>--connect-host 地址</code>。多台机器用同一条命令即可自动负载均衡。</p>
+      <template #foot><button class="btn danger" @click="resetToken">重置令牌</button><button class="btn primary" @click="copyText(install.install_cmd)">复制命令</button></template>
+    </modal>
+
+    <modal v-if="form" :title="form.id ? '编辑自备单端组' : '新建自备单端组'" wide @close="form = null">
+      <form id="single-form" @submit.prevent="save">
+        <div class="grid2">
+          <div class="field"><label>名称</label><input type="text" v-model.trim="form.name" required maxlength="64" placeholder="例如:香港落地 HK-01"></div>
+          <div class="field"><label>备注</label><input type="text" v-model="form.note"></div>
+        </div>
+        <template v-if="!form.advanced">
+          <div class="grid3">
+            <div class="field"><label>隧道传输层</label><select v-model="form.config.transport" :disabled="form.config.cdn">
+              <option value="tls">TLS(推荐)</option><option value="wss">WebSocket + TLS</option><option value="http">HTTP 伪装</option>
+              <option value="ws">WebSocket(明文头)</option><option value="tcp">TCP(仅专线)</option></select></div>
+            <div class="field"><label>TLS 握手指纹</label><select v-model="form.config.fingerprint" :disabled="!usesTLS(form.config)">
+              <option value="">默认</option><option v-for="fp in tlsFingerprints" :key="fp" :value="fp">{{ fp }}</option></select></div>
+            <div class="field"><label>TLS SNI</label><input type="text" v-model.trim="form.config.sni" placeholder="留空自动生成" :disabled="!usesTLS(form.config)"></div>
+          </div>
+          <div class="grid2">
+            <label class="check" style="margin-top:24px"><input type="checkbox" v-model="form.config.mux" :disabled="forcedMux(form.config)">多路复用</label>
+            <div class="field"><label>复用连接数</label><input type="number" min="1" max="32" v-model="form.config.mux_conns"></div>
+          </div>
+          <label class="check"><input type="checkbox" v-model="form.config.udp_over_tcp">UDP 走隧道(UDP over TCP)</label>
+          <label class="check"><input type="checkbox" v-model="form.config.allow_private">允许转发到单端本机 / 内网地址(推荐,便于转发 127.0.0.1 端口)</label>
+          <label class="check" v-if="data.reverse_supported"><input type="checkbox" v-model="form.config.use_reverse" :disabled="form.config.cdn">NAT / 无公网 IP 反向连入(由单端主动连接入口的反向隧道端口)</label>
+          <details class="more" :open="form.config.cdn || !!form.config.connect_host || !!form.config.tunnel_port || ['ws','wss','http'].includes(form.config.transport)">
+            <summary>监听端口、连接地址与 CDN</summary>
+            <div class="grid3">
+              <div class="field"><label>监听端口</label><input type="number" min="0" max="65535" v-model="form.config.tunnel_port"><div class="hint">0 = 自动选择</div></div>
+              <div class="field"><label>入口连接地址</label><input type="text" v-model.trim="form.config.connect_host" placeholder="留空用机器公网 IP"></div>
+              <div class="field"><label>入口连接端口</label><input type="number" min="0" max="65535" v-model="form.config.connect_port"><div class="hint">0 = 监听端口</div></div>
+            </div>
+            <div class="grid2">
+              <div class="field"><label>Host 头</label><input type="text" v-model.trim="form.config.ws_host" placeholder="留空用连接地址"></div>
+              <div class="field"><label>请求路径</label><input type="text" v-model.trim="form.config.ws_path"></div>
+            </div>
+            <label class="check"><input type="checkbox" v-model="form.config.cdn">经 CDN 中转(单端监听明文 WebSocket 供 CDN 回源)</label>
+            <label class="check" v-if="form.config.cdn"><input type="checkbox" v-model="form.config.cdn_tls">入口到 CDN 使用 HTTPS</label>
+          </details>
+        </template>
+        <div class="field" v-else><label>配置 (JSON)</label><textarea class="code" rows="12" v-model="form.json" spellcheck="false"></textarea></div>
+      </form>
+      <template #foot>
+        <button class="btn" style="margin-right:auto" @click="toggleAdvanced">{{ form.advanced ? '返回表单' : '高级编辑' }}</button>
+        <button class="btn" @click="form = null">取消</button><button class="btn primary" form="single-form">{{ form.id ? '保存' : '创建并获取命令' }}</button>
+      </template>
     </modal>
   </div>`,
 };
@@ -708,6 +1055,6 @@ const AccountPage = {
 const Logo = { template: `<svg viewBox="0 0 32 32" aria-hidden="true"><path d="M4 11h15a3.2 3.2 0 1 0-3.2-3.2M4 16.5h23M4 22h17a3.2 3.2 0 1 1-3.2 3.2" fill="none" stroke="#4fd0c8" stroke-width="2.4" stroke-linecap="round"/></svg>` };
 
 const pages = {
-  '/': OverviewPage, '/rules': RulesPage, '/status': StatusPage, '/shop': ShopPage, '/account': AccountPage,
+  '/': OverviewPage, '/rules': RulesPage, '/single': SingleEndPage, '/status': StatusPage, '/shop': ShopPage, '/account': AccountPage,
 };
-const userNav = [['/', '概览'], ['/rules', '转发规则'], ['/status', '节点状态'], ['/shop', '商城'], ['/account', '账号']];
+const userNav = [['/', '概览'], ['/rules', '转发规则'], ['/single', '我的单端'], ['/status', '节点状态'], ['/shop', '商城'], ['/account', '账号']];

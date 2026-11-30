@@ -1000,3 +1000,159 @@ func TestNativeSessionKeyExpiry(t *testing.T) {
 		t.Fatal("idle deadline extended key lifetime")
 	}
 }
+
+func TestStandaloneCertAndSPKIPin(t *testing.T) {
+	key := NewKey()
+	c1, k1, p1, err := DeriveStandaloneCert(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, k2, p2, err := DeriveStandaloneCert(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p3, err := StandaloneCertPin(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(p1, "spki:") || p1 != p2 || p1 != p3 || k1 != k2 {
+		t.Fatalf("standalone key/pin mismatch: p1=%s p2=%s p3=%s", p1, p2, p3)
+	}
+	cert, err := ParseCert(c1, k1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := DeriveStandaloneCert("not-hex"); err == nil {
+		t.Fatal("expected invalid hex key error")
+	}
+	otherPin, _ := StandaloneCertPin(NewKey())
+	if err := checkPin([]*x509.Certificate{cert.Leaf}, otherPin); err == nil {
+		t.Fatal("expected SPKI pin mismatch")
+	}
+
+	_ = c2
+	ln := hashServer(t)
+	keys, _ := DeriveKeys(key)
+	for _, tr := range []string{TransportTLS, TransportWSS} {
+		srv, err := NewServer(ServerConfig{Bind: "127.0.0.1", Transport: tr, Keys: keys, Cert: &cert, Path: "/s"}, pipeHandler(ln.Addr().String()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, fp := range append([]string{""}, Fingerprints()...) {
+			t.Run(tr+"/"+fp, func(t *testing.T) {
+				cli, err := NewClient(&proto.TunnelSpec{
+					Endpoints: []string{fmt.Sprintf("127.0.0.1:%d", srv.Port())},
+					Transport: tr, Mux: true, Key: key, Path: "/s", CertPin: p1, SNI: "localhost", Fingerprint: fp,
+				}, ClientOpts{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := roundTrip(t, cli, 32*1024); err != nil {
+					cli.Close()
+					t.Fatal(err)
+				}
+				cli.Close()
+			})
+		}
+		srv.Close()
+	}
+}
+
+func TestStreamHeaderTargetAndStandaloneUDP(t *testing.T) {
+	for _, tc := range []StreamHeader{
+		{Cmd: CmdTCP, RuleID: 7, Src: testSrc, Target: "127.0.0.1:443"},
+		{Cmd: CmdUDP, RuleID: 99, Src: testSrc, ALPN: "h2", Target: "example.com:8443"},
+		{Cmd: CmdTCP, RuleID: 1, Target: strings.Repeat("a", maxTargetLen)},
+	} {
+		raw := appendStreamHeader(nil, tc)
+		got, err := readStreamHeader(bytes.NewReader(raw))
+		if err != nil || got.Cmd != tc.Cmd || got.RuleID != tc.RuleID || got.Src != tc.Src || got.ALPN != tc.ALPN || got.Target != tc.Target {
+			t.Fatalf("header round-trip mismatch: got=%+v want=%+v err=%v", got, tc, err)
+		}
+	}
+
+	uc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer uc.Close()
+	go func() {
+		buf := make([]byte, 65535)
+		for {
+			n, from, err := uc.ReadFromUDPAddrPort(buf)
+			if err != nil {
+				return
+			}
+			uc.WriteToUDPAddrPort(buf[:n], from)
+		}
+	}()
+
+	key := NewKey()
+	keys, _ := DeriveKeys(key)
+	wantTarget := uc.LocalAddr().String()
+	ln, err := ListenStandaloneUDP(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}, keys, func(_ netip.AddrPort, target string) (relay.Upstream, error) {
+		if target != wantTarget {
+			return nil, fmt.Errorf("unexpected target %q", target)
+		}
+		c, err := relay.NewDialer(true).DialUDP(context.Background(), target)
+		if err != nil {
+			return nil, err
+		}
+		return relay.UDPConnUpstream{UDPConn: c}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	cli, err := NewClient(&proto.TunnelSpec{
+		Endpoints: []string{ln.Addr().String()},
+		Transport: TransportTCP, Key: key, Standalone: true,
+	}, ClientOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	up, err := cli.OpenStandaloneUDP(context.Background(), 1, testSrc, wantTarget, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer up.Close()
+	payload := bytes.Repeat([]byte("kaze-standalone-udp-"), 400) // exercises multi-chunk DTLS fragmentation
+	if err := up.Send(payload); err != nil {
+		t.Fatal(err)
+	}
+	recv := make([]byte, len(payload)+64)
+	n, err := up.Recv(recv)
+	if err != nil || !bytes.Equal(recv[:n], payload) {
+		t.Fatalf("standalone native UDP mismatch: n=%d err=%v", n, err)
+	}
+}
+
+func TestClientRestrictEndpoints(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	cli, err := NewClient(&proto.TunnelSpec{
+		Endpoints:         []string{ln.Addr().String()},
+		Transport:         TransportTCP,
+		Key:               NewKey(),
+		Mux:               false,
+		RestrictEndpoints: true,
+	}, ClientOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, _, err := cli.Open(ctx, StreamHeader{Cmd: CmdTCP, RuleID: 1, Target: "example.com:80"}); err == nil {
+		t.Fatal("expected RestrictEndpoints to block 127.0.0.1 TCP dial")
+	}
+	if _, err := cli.OpenStandaloneUDP(ctx, 1, testSrc, "example.com:53", false); err == nil {
+		t.Fatal("expected RestrictEndpoints to block 127.0.0.1 UDP resolve")
+	}
+}

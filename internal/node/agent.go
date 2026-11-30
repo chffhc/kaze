@@ -43,6 +43,13 @@ type Options struct {
 	Iface       string // 探针统计的网卡,逗号分隔;为空自动选择
 	ConfigFile  string // 独立模式:从本地 JSON 读取 NodeConfig,不连接面板
 	Insecure    bool   // 连接面板时跳过证书校验(仅调试)
+
+	Standalone             bool   // 独立单端模式:不连接面板,仅启动隧道服务端
+	StandaloneTransport    string // 独立单端传输层:tls / wss / http / ws / tcp
+	StandaloneKey          string // 独立单端预共享密钥(hex)
+	StandalonePath         string // 独立单端请求路径(ws/wss/http)
+	StandaloneTarget       string // 独立单端固定目标 host:port
+	StandaloneAllowPrivate bool   // 独立单端允许转发到本机或内网目标
 }
 
 type state struct {
@@ -115,6 +122,9 @@ func (a *Agent) saveState() error {
 
 // Run 运行节点端直到 ctx 结束。
 func Run(ctx context.Context, opt Options) (runErr error) {
+	if opt.Standalone {
+		return runStandalone(ctx, opt)
+	}
 	if opt.StateDir == "" {
 		opt.StateDir = "."
 	}

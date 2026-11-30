@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -145,6 +146,13 @@ var errPinMismatch = errors.New("对端证书指纹不匹配")
 func checkPin(certs []*x509.Certificate, pin string) error {
 	if len(certs) == 0 {
 		return errors.New("对端未提供证书")
+	}
+	if want, ok := strings.CutPrefix(pin, "spki:"); ok {
+		sum := sha256.Sum256(certs[0].RawSubjectPublicKeyInfo)
+		if hex.EncodeToString(sum[:]) != want {
+			return errPinMismatch
+		}
+		return nil
 	}
 	sum := sha256.Sum256(certs[0].Raw)
 	if hex.EncodeToString(sum[:]) != pin {

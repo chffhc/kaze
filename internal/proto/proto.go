@@ -12,7 +12,7 @@ import (
 )
 
 // Version 是面板与节点共用的版本号。
-const Version = "1.1.1"
+const Version = "1.2.0"
 
 // 消息类型
 const (
@@ -90,6 +90,10 @@ type TunnelSpec struct {
 	Fingerprint string `json:"fp,omitempty"`
 	// Reverse 表示这条隧道由出口主动拨入(反向隧道):入口不再连接 Endpoints,而是在出口保持的连接上开流。
 	Reverse bool `json:"reverse,omitempty"`
+	// Standalone 表示面板外独立单端隧道:入口在流头里携带转发目标,并由入口执行 PROXY protocol 与回源 TLS。
+	Standalone bool `json:"standalone,omitempty"`
+	// RestrictEndpoints 为 true 时拒绝连接内网/本机/保留地址上的隧道对端(防止用户配置单端触发 SSRF)。
+	RestrictEndpoints bool `json:"restrict_endpoints,omitempty"`
 }
 
 // TLSInbound 是规则的 TLS 入站设置:入口终结 TLS,把内层明文流量交给后续链路。
