@@ -9,15 +9,20 @@ import (
 	"strings"
 
 	"kaze/internal/proto"
+	"kaze/internal/relay"
+	"kaze/internal/tunnel"
 )
 
 // The same owner policy is applied to proposed rules and to copies of stored
 // rules. Never persist a runtime rejection as a manual pause.
 type rulePolicy struct {
-	nodeIPs map[int64][]netip.Addr
-	all     []*Group
-	groups  groupSet
-	plans   map[int64][]int64
+	nodeIPs         map[int64][]netip.Addr
+	all             []*Group
+	groups          groupSet
+	plans           map[int64][]int64
+	selfWithinQuota map[int64]bool // user single-end group ID -> within owner's max_self_groups
+	selfActive      map[int64]bool // user single-end group ID -> owner active && within quota
+	selfOwners      map[int64]*User
 }
 
 // Only rules targeting their own listen port need advertised addresses at dial time.
@@ -54,11 +59,66 @@ func loadRulePolicy(q dbq) (*rulePolicy, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &rulePolicy{all: groups, groups: toGroupSet(groups), plans: make(map[int64][]int64, len(plans))}
+	p := &rulePolicy{
+		all:             groups,
+		groups:          toGroupSet(groups),
+		plans:           make(map[int64][]int64, len(plans)),
+		selfWithinQuota: map[int64]bool{},
+		selfActive:      map[int64]bool{},
+		selfOwners:      map[int64]*User{},
+	}
 	for _, plan := range plans {
 		p.plans[plan.ID] = plan.Groups
 	}
-	return p, nil
+	rows, err := q.Query(`SELECT g.id, g.owner_id, u.role, u.plan_id, u.max_self_groups,
+		(CASE WHEN `+activeUserSQL+` THEN 1 ELSE 0 END)
+		FROM device_groups g JOIN users u ON u.id=g.owner_id
+		WHERE g.owner_id>0 ORDER BY g.owner_id, g.id`, now())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	counts := map[int64]int{}
+	for rows.Next() {
+		var gid, oid int64
+		var role string
+		var planID int64
+		var maxSelf int
+		var active bool
+		if err := rows.Scan(&gid, &oid, &role, &planID, &maxSelf, &active); err != nil {
+			return nil, err
+		}
+		counts[oid]++
+		owner := p.selfOwners[oid]
+		if owner == nil {
+			owner = &User{ID: oid, Role: role, PlanID: planID, MaxSelfGroups: maxSelf}
+			p.selfOwners[oid] = owner
+		}
+		within := owner.IsAdmin() || counts[oid] <= maxSelf
+		if within {
+			p.selfWithinQuota[gid] = true
+			if active {
+				p.selfActive[gid] = true
+			}
+		}
+	}
+	return p, rows.Err()
+}
+
+// reverseAllowed 报告入口组 in 是否允许出口组 out 通过反向隧道拨入。
+func (p *rulePolicy) reverseAllowed(ig, og *Group) bool {
+	if ig == nil || og == nil || ig.Type != proto.RoleIn || og.Type != proto.RoleOut ||
+		og.Config.CDN || ig.Config.RevCertPEM == "" || ig.Config.RevCertPin == "" {
+		return false
+	}
+	if og.OwnerID == 0 {
+		return matchGroupList(ig.Config.ReverseGroups, og.ID)
+	}
+	if !ig.Config.AllowSelfReverse || ig.Config.SelfOutPolicy == 1 || !og.Config.UseReverse || !p.selfActive[og.ID] {
+		return false
+	}
+	owner := p.selfOwners[og.OwnerID]
+	return owner != nil && (owner.IsAdmin() || ig.Public || containsID(p.plans[owner.PlanID], ig.ID))
 }
 func rulePortRanges(g *Group) [][2]int {
 	ranges, _ := parsePortRange(g.Config.PortRange)
@@ -69,7 +129,7 @@ func rulePortRanges(g *Group) [][2]int {
 }
 func (p *rulePolicy) authorize(owner *User, r *Rule) error {
 	allowed := func(g *Group, role string) bool {
-		return g != nil && g.Type == role && (owner.IsAdmin() || g.Public || containsID(p.plans[owner.PlanID], g.ID))
+		return g != nil && g.OwnerID == 0 && g.Type == role && (owner.IsAdmin() || g.Public || containsID(p.plans[owner.PlanID], g.ID))
 	}
 	ig := p.groups[r.InGroup]
 	if !allowed(ig, proto.RoleIn) {
@@ -116,7 +176,35 @@ func (p *rulePolicy) authorize(owner *User, r *Rule) error {
 		}
 		r.Proto = "tcp"
 	}
+	if r.Standalone != nil && r.Standalone.Endpoint != "" {
+		if ig.Config.DirectMode == 2 {
+			return errors.New("该入口组只允许直接转发")
+		}
+		if ig.Config.SelfOutPolicy == 1 && !owner.IsAdmin() {
+			return errors.New("该入口组不允许使用独立单端")
+		}
+		if !owner.IsAdmin() && owner.MaxSelfGroups <= 0 {
+			return errors.New("当前套餐不支持单端转发")
+		}
+		if !ig.Config.AllowPrivate && !owner.IsAdmin() {
+			if host, _, err := net.SplitHostPort(r.Standalone.Endpoint); err == nil {
+				if ip, err := netip.ParseAddr(host); err == nil && relay.RestrictedAddr(ip) {
+					return errors.New("单端地址不能为内网或本机 IP")
+				}
+			}
+		}
+		if !tunnel.ValidTransport(r.Standalone.Transport) {
+			return errors.New("独立单端传输层无效")
+		}
+		if _, err := tunnel.DeriveKeys(r.Standalone.Key); err != nil {
+			return errors.New("独立单端密钥无效")
+		}
+		return nil
+	}
 	if r.OutGroup == 0 {
+		if ig.Config.SelfOutPolicy == 2 && !owner.IsAdmin() {
+			return errors.New("该入口组只允许使用单端")
+		}
 		if ig.Config.DirectMode == 1 && !owner.IsAdmin() {
 			return errors.New("该入口组不允许直接转发,请选择出口组")
 		}
@@ -126,6 +214,29 @@ func (p *rulePolicy) authorize(owner *User, r *Rule) error {
 		return errors.New("该入口组只允许直接转发")
 	}
 	og := p.groups[r.OutGroup]
+	if og != nil && og.OwnerID != 0 {
+		if og.Type != proto.RoleOut || og.OwnerID != owner.ID {
+			return errors.New("出口组不存在或无权使用")
+		}
+		if ig.Config.SelfOutPolicy == 1 && !owner.IsAdmin() {
+			return errors.New("该入口组不允许使用自备单端")
+		}
+		if !owner.IsAdmin() && (owner.MaxSelfGroups <= 0 || !p.selfWithinQuota[og.ID]) {
+			return errors.New("自备单端设备组超出当前套餐上限")
+		}
+		if og.Config.UseReverse && !ig.Config.AllowSelfReverse {
+			return errors.New("该入口组未开启用户自备单端反向隧道接入")
+		}
+		if !ig.Config.AllowPrivate && !owner.IsAdmin() && og.Config.ConnectHost != "" {
+			if ip, err := netip.ParseAddr(og.Config.ConnectHost); err == nil && relay.RestrictedAddr(ip) {
+				return errors.New("单端连接地址不能为内网或本机 IP")
+			}
+		}
+		return nil
+	}
+	if ig.Config.SelfOutPolicy == 2 && !owner.IsAdmin() {
+		return errors.New("该入口组只允许使用单端")
+	}
 	if !allowed(og, proto.RoleOut) && !allowed(og, proto.RoleChain) {
 		return errors.New("出口组不存在或无权使用")
 	}

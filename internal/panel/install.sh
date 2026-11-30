@@ -9,12 +9,19 @@
 #   --rev-port 端口      入口:开启反向隧道监听,让内网里的出口主动连进来
 #   --connect-host 地址  指定对端连接本机使用的地址(专线内网 IP 等)
 #   --bind 地址          监听绑定的本机地址
+#   --standalone         独立单端模式(不连接面板,仅启动隧道服务端)
+#   --transport 传输层   独立单端传输层(tls/wss/http/ws/tcp,默认 tls)
+#   --key 密钥           独立单端预共享密钥(hex,留空自动生成并持久化)
+#   --path 路径          独立单端 ws/wss/http 请求路径(默认 /)
+#   --target 目标        独立单端固定转发目标 host:port(留空则使用入口流目标)
+#   --no-private         独立单端拒绝转发到本机/内网目标
 #   --uninstall          卸载
 # 环境变量:
 #   OPTIMIZE=1           写入一组常用的内核网络参数(BBR、连接队列、缓冲区)
 set -euo pipefail
 
 PANEL=""; TOKEN=""; NAME="kaze-node"; EXTRA=""; UNINSTALL=0
+STANDALONE=0; ST_TRANSPORT=""; ST_KEY=""; ST_PATH=""; ST_TARGET=""; ST_NO_PRIVATE=0
 add_port() {
   [[ $2 =~ ^[0-9]{1,5}$ ]] && (( 10#$2 <= 65535 )) || { echo "端口无效" >&2; exit 1; }
   EXTRA="$EXTRA -$1 $2"
@@ -32,6 +39,12 @@ while [ $# -gt 0 ]; do
     --rev-port) add_port rev-port "$2"; shift 2 ;;
     --connect-host) add_host connect-host "$2"; shift 2 ;;
     --bind) add_host bind "$2"; shift 2 ;;
+    --standalone) STANDALONE=1; shift ;;
+    --transport) ST_TRANSPORT="$2"; shift 2 ;;
+    --key) ST_KEY="$2"; shift 2 ;;
+    --path) ST_PATH="$2"; shift 2 ;;
+    --target) ST_TARGET="$2"; shift 2 ;;
+    --no-private) ST_NO_PRIVATE=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
     *) echo "未知参数: $1"; exit 1 ;;
   esac
@@ -49,7 +62,7 @@ MARK_TMP="$DIR/.kaze-install-v1.tmp"
 UNIT_TMP="$UNIT.kaze-tmp"
 ENV_TMP="$DIR/env.kaze-tmp"
 # 固定文件清单，不从标记或目录内容读取待删除的路径。
-FILES=("$DIR/kaze-node" "$DIR/env" "$DIR/kaze-node.json" "$DIR/kaze-node.json.tmp" "$DIR/kaze-traffic-v2.outbox" "$DIR/kaze-traffic-v2.outbox.tmp" "$MARK_TMP" "$ENV_TMP" "$UNIT_TMP")
+FILES=("$DIR/kaze-node" "$DIR/env" "$DIR/kaze-node.json" "$DIR/kaze-node.json.tmp" "$DIR/kaze-standalone.json" "$DIR/kaze-standalone.json.tmp" "$DIR/kaze-traffic-v2.outbox" "$DIR/kaze-traffic-v2.outbox.tmp" "$MARK_TMP" "$ENV_TMP" "$UNIT_TMP")
 exists() { [[ -e $1 || -L $1 ]]; }
 trusted() {
   local mode
@@ -151,11 +164,20 @@ if [ "$UNINSTALL" = "1" ]; then
   exit 0
 fi
 
-[ -n "$PANEL" ] && [ -n "$TOKEN" ] || { echo "用法: install.sh -u 面板地址 -t 对接令牌"; exit 1; }
-
 panel_pattern='^https?://[][a-zA-Z0-9.:_~/%+-]+$'
-[[ $PANEL =~ $panel_pattern ]] || die '面板地址格式无效'
-[[ $TOKEN =~ ^[a-zA-Z0-9_-]+$ ]] || die '对接令牌格式无效'
+if [ "$STANDALONE" = "1" ]; then
+  [ -n "$PANEL" ] || { echo "用法: install.sh -u 面板地址 --standalone [--port 端口] [--transport tls] [--key 密钥]"; exit 1; }
+  [[ $PANEL =~ $panel_pattern ]] || die '面板地址格式无效'
+  [ -z "$ST_TRANSPORT" ] || [[ $ST_TRANSPORT =~ ^(tls|wss|http|ws|tcp)$ ]] || die '传输层无效'
+  [ -z "$ST_KEY" ] || [[ $ST_KEY =~ ^[0-9a-fA-F]{32,128}$ ]] || die '密钥需为 32-128 位十六进制字符'
+  [ -z "$ST_PATH" ] || [[ $ST_PATH =~ ^/[A-Za-z0-9/_.~-]*$ ]] || die '路径格式无效'
+  [ -z "$ST_TARGET" ] || [[ $ST_TARGET =~ ^[][a-zA-Z0-9_.:-]+$ ]] || die '转发目标格式无效'
+  EXTRA="$EXTRA -standalone"
+else
+  [ -n "$PANEL" ] && [ -n "$TOKEN" ] || { echo "用法: install.sh -u 面板地址 -t 对接令牌"; exit 1; }
+  [[ $PANEL =~ $panel_pattern ]] || die '面板地址格式无效'
+  [[ $TOKEN =~ ^[a-zA-Z0-9_-]+$ ]] || die '对接令牌格式无效'
+fi
 
 if [ "${OPTIMIZE:-0}" = "1" ]; then
   trusted /etc/sysctl.d && [[ -d /etc/sysctl.d ]] || die 'sysctl 目录不安全'
@@ -188,7 +210,18 @@ mv -fT -- "$download" "$DIR/kaze-node"
 trap - EXIT
 
 # Accept either exact unit digest during the atomic unit replacement.
-printf 'KAZE_PANEL=%s\nKAZE_TOKEN=%s\nKAZE_STATE=%s\n' "$PANEL" "$TOKEN" "$DIR" > "$ENV_TMP"
+if [ "$STANDALONE" = "1" ]; then
+  {
+    printf 'KAZE_STATE=%s\nKAZE_STANDALONE=1\n' "$DIR"
+    [ -z "$ST_TRANSPORT" ] || printf 'KAZE_TRANSPORT=%s\n' "$ST_TRANSPORT"
+    [ -z "$ST_KEY" ] || printf 'KAZE_KEY=%s\n' "$ST_KEY"
+    [ -z "$ST_PATH" ] || printf 'KAZE_PATH=%s\n' "$ST_PATH"
+    [ -z "$ST_TARGET" ] || printf 'KAZE_TARGET=%s\n' "$ST_TARGET"
+    [ "$ST_NO_PRIVATE" = "0" ] || printf 'KAZE_ALLOW_PRIVATE=0\n'
+  } > "$ENV_TMP"
+else
+  printf 'KAZE_PANEL=%s\nKAZE_TOKEN=%s\nKAZE_STATE=%s\n' "$PANEL" "$TOKEN" "$DIR" > "$ENV_TMP"
+fi
 render_unit "$EXTRA" > "$UNIT_TMP"
 chmod 644 "$UNIT_TMP"
 {

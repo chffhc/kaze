@@ -124,6 +124,15 @@ func WithExcludedTargets(ctx context.Context, listenPort int, targets []netip.Ad
 	return context.WithValue(ctx, excludedTargetsKey{}, excludedTargets{listenPort: listenPort, advertised: targets})
 }
 
+// RestrictedControl 拒绝连接到内网、本机或保留地址(在完成 DNS 解析后对实际 IP 校验)。
+func RestrictedControl(_ context.Context, _, address string, _ syscall.RawConn) error {
+	ap, err := netip.ParseAddrPort(address)
+	if err != nil || RestrictedAddr(ap.Addr()) {
+		return ErrPrivateTarget
+	}
+	return nil
+}
+
 func (d *Dialer) control(ctx context.Context, network, address string, _ syscall.RawConn) error {
 	ap, err := netip.ParseAddrPort(address)
 	if err != nil {

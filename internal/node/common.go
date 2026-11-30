@@ -69,7 +69,11 @@ func (ts *tunnelSet) apply(specs map[int64]*proto.TunnelSpec, o tunnel.ClientOpt
 		}
 		cli, err := tunnel.NewClient(spec, o)
 		if err != nil {
-			log.Printf("[%s] 出口组 #%d 隧道配置无效: %v", ts.tag, gid, err)
+			if spec.Standalone {
+				log.Printf("[%s] 独立单端隧道 #%d 配置无效: %v", ts.tag, gid, err)
+			} else {
+				log.Printf("[%s] 出口组 #%d 隧道配置无效: %v", ts.tag, gid, err)
+			}
 			continue
 		}
 		ts.entries[gid] = &tunnelEntry{spec: *spec, opts: o, cli: cli}
@@ -128,6 +132,21 @@ func connectTarget(ctx context.Context, d *relay.Dialer, bal *relay.Balancer, ha
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	conn, prefix, err = wrapTargetConn(ctx, raw, be.Addr, o)
+	if err != nil {
+		raw.Close()
+		be.Active.Add(-1)
+		// 握手失败计入目标的故障次数;但声明了客户端协商出的 ALPN 时,失败可能只是该客户端的协议目标不支持
+		if o.origin != nil && o.alpn == "" {
+			bal.Report(be, false)
+		}
+		return nil, nil, nil, err
+	}
+	return conn, be, prefix, nil
+}
+
+// wrapTargetConn 在已建立到目标(或独立单端)的连接上写入 PROXY protocol 头并在需要时完成回源 TLS 握手。
+func wrapTargetConn(ctx context.Context, raw net.Conn, targetAddr string, o targetOpts) (conn net.Conn, prefix []byte, err error) {
 	if o.proxyProtocol > 0 {
 		dst := o.dst
 		if !dst.IsValid() {
@@ -136,16 +155,7 @@ func connectTarget(ctx context.Context, d *relay.Dialer, bal *relay.Balancer, ha
 		prefix = relay.ProxyHeader(o.proxyProtocol, o.src, dst)
 	}
 	if o.origin == nil {
-		return raw, be, prefix, nil
-	}
-	fail := func(err error) (net.Conn, *relay.Backend, []byte, error) {
-		raw.Close()
-		be.Active.Add(-1)
-		// 握手失败计入目标的故障次数;但声明了客户端协商出的 ALPN 时,失败可能只是该客户端的协议目标不支持
-		if o.alpn == "" {
-			bal.Report(be, false)
-		}
-		return nil, nil, nil, err
+		return raw, prefix, nil
 	}
 	// PROXY 头属于传输层,必须在 TLS 握手之前以明文发出(与 nginx 的 "listen ... ssl proxy_protocol" 一致)
 	if len(prefix) > 0 {
@@ -153,13 +163,13 @@ func connectTarget(ctx context.Context, d *relay.Dialer, bal *relay.Balancer, ha
 		_, err := raw.Write(prefix)
 		raw.SetWriteDeadline(time.Time{})
 		if err != nil {
-			return fail(err)
+			return nil, nil, err
 		}
 		prefix = nil
 	}
 	name := o.origin.SNI
 	if name == "" {
-		name, _, _ = net.SplitHostPort(be.Addr) // IP 字面量不会作为 SNI 发出,但开启校验时会用它核对证书
+		name, _, _ = net.SplitHostPort(targetAddr) // IP 字面量不会作为 SNI 发出,但开启校验时会用它核对证书
 	}
 	cfg := &tls.Config{ServerName: name, InsecureSkipVerify: !o.origin.Verify, MinVersion: tls.VersionTLS12}
 	if o.alpn != "" {
@@ -167,9 +177,9 @@ func connectTarget(ctx context.Context, d *relay.Dialer, bal *relay.Balancer, ha
 	}
 	tc := tls.Client(raw, cfg)
 	if err := tc.HandshakeContext(ctx); err != nil {
-		return fail(fmt.Errorf("回源 TLS 握手失败: %w", err))
+		return nil, nil, fmt.Errorf("回源 TLS 握手失败: %w", err)
 	}
-	return tc, be, nil, nil
+	return tc, nil, nil
 }
 
 // tcping 并发测量到各地址的 TCP 建连耗时。
@@ -208,6 +218,11 @@ func tunnelHops(from string, cli *tunnel.Client) []proto.DiagHop {
 		return []proto.DiagHop{{From: from, To: "下一跳出口组", Error: "出口组不可用(隧道配置未下发或无效)"}}
 	}
 	name := fmt.Sprintf("出口组 #%d", cli.Spec.GroupID)
+	toPrefix := "出口 "
+	if cli.Spec.Standalone {
+		name = "独立单端"
+		toPrefix = "独立单端 "
+	}
 	if rev, n, rtt, err := cli.ReverseStatus(); rev {
 		h := proto.DiagHop{From: from, To: fmt.Sprintf("%s(反向隧道,%d 条连接)", name, n), Ms: float64(rtt.Microseconds()) / 1000}
 		if err != nil {
@@ -218,5 +233,5 @@ func tunnelHops(from string, cli *tunnel.Client) []proto.DiagHop {
 	if len(cli.Endpoints()) == 0 {
 		return []proto.DiagHop{{From: from, To: name, Error: "出口组没有可连接的节点"}}
 	}
-	return tcping(from, "出口 ", cli.Endpoints(), relay.NewDialer(true))
+	return tcping(from, toPrefix, cli.Endpoints(), relay.NewDialer(!cli.Spec.RestrictEndpoints))
 }

@@ -156,10 +156,10 @@ func (h *Hub) pushConfig(c *nodeConn, cfg *proto.NodeConfig, force bool) {
 	if out.Inbound != nil && c.hello.RevPort == 0 {
 		out.Inbound = withoutReverse(out.Inbound)
 	}
-	// 1.1 之前的节点端不认识新增的字段,会把这些规则当成普通规则来跑(例如把 TLS 入站规则变成明文转发)。
+	// 1.1 / 1.2 之前的节点端不认识新增的字段,会把这些规则当成普通规则来跑(例如把 TLS 入站或独立单端规则变成明文直连)。
 	// 这类规则不下发给它们,并在规则状态里说明原因。
 	var skipped map[int64]string
-	if !versionAtLeast(c.hello.Version, "1.1.0") {
+	if !versionAtLeast(c.hello.Version, "1.2.0") {
 		out.Inbound, out.Outbound, skipped = forLegacyNode(out.Inbound, out.Outbound, c.hello.Version)
 	}
 	body, _ := json.Marshal(struct {
@@ -217,9 +217,14 @@ func versionAtLeast(v, min string) bool {
 	return true
 }
 
-// forLegacyNode 为 1.0.x 的节点端裁剪配置(返回副本,不修改原配置),并给出被去掉的规则及原因。
+// forLegacyNode 为旧版本节点端裁剪配置(返回副本,不修改原配置),并给出被去掉的规则及原因。
 func forLegacyNode(in *proto.InboundConfig, out *proto.OutboundConfig, ver string) (*proto.InboundConfig, *proto.OutboundConfig, map[int64]string) {
 	skipped := map[int64]string{}
+	legacy11 := !versionAtLeast(ver, "1.1.0")
+	legacy12 := !versionAtLeast(ver, "1.2.0")
+	if !legacy11 && !legacy12 {
+		return in, out, nil
+	}
 	why := func(feature string) string {
 		return fmt.Sprintf("节点端版本 %s 不支持%s,请把这台机器升级到 %s", ver, feature, proto.Version)
 	}
@@ -228,24 +233,33 @@ func forLegacyNode(in *proto.InboundConfig, out *proto.OutboundConfig, ver strin
 		cp.Rules = make([]proto.Rule, 0, len(in.Rules))
 		cp.Tunnels = make(map[int64]*proto.TunnelSpec, len(in.Tunnels))
 		for k, ts := range in.Tunnels {
-			if ts.Transport != tunnel.TransportHTTP {
-				cp.Tunnels[k] = ts
+			if legacy11 && ts.Transport == tunnel.TransportHTTP {
+				continue
 			}
+			if legacy12 && ts.Standalone {
+				continue
+			}
+			cp.Tunnels[k] = ts
 		}
 		for _, r := range in.Rules {
+			ts := in.Tunnels[r.OutGroup]
 			switch {
-			case r.TLS != nil:
+			case legacy11 && r.TLS != nil:
 				skipped[r.ID] = why(" TLS 入站")
-			case r.OutGroup != 0 && in.Tunnels[r.OutGroup] != nil && in.Tunnels[r.OutGroup].Transport == tunnel.TransportHTTP:
+			case legacy11 && r.OutGroup != 0 && ts != nil && ts.Transport == tunnel.TransportHTTP:
 				skipped[r.ID] = why(" HTTP 伪装传输层")
+			case legacy12 && r.OutGroup != 0 && ts != nil && ts.Standalone:
+				skipped[r.ID] = why("独立单端转发")
 			default:
 				cp.Rules = append(cp.Rules, r)
 			}
 		}
-		cp.Reverse, cp.TLSRejectEmptySNI = nil, false
+		if legacy11 {
+			cp.Reverse, cp.TLSRejectEmptySNI = nil, false
+		}
 		in = &cp
 	}
-	if out != nil {
+	if out != nil && legacy11 {
 		cp := *out
 		cp.Rules = make([]proto.OutRule, 0, len(out.Rules))
 		for _, r := range out.Rules {
@@ -427,12 +441,19 @@ func reverseFor(in, out *Group) bool {
 }
 
 // tunnelSpec 生成"连接出口组 g"所需的隧道配置。from 是发起连接的入口组(出口之间的链路传 nil)。
-func (h *Hub) tunnelSpec(g *Group, withFallback bool, groups groupSet, from *Group) *proto.TunnelSpec {
+func (h *Hub) tunnelSpec(g *Group, withFallback bool, groups groupSet, from *Group, policy *rulePolicy) *proto.TunnelSpec {
 	cfg := &g.Config
+	rev := false
+	if policy != nil {
+		rev = policy.reverseAllowed(from, g)
+	} else {
+		rev = reverseFor(from, g)
+	}
 	spec := &proto.TunnelSpec{
 		GroupID: g.ID, Endpoints: h.endpoints(g), Transport: cfg.Transport, Mux: cfg.Mux, MuxConns: cfg.MuxConns,
 		Key: cfg.TunnelKey, SNI: cfg.SNI, Host: cfg.WSHost, Path: cfg.WSPath, UDPOverTCP: cfg.UDPOverTCP,
-		Reverse: reverseFor(from, g),
+		Reverse:           rev,
+		RestrictEndpoints: g.OwnerID != 0 && from != nil && !from.Config.AllowPrivate,
 	}
 	switch {
 	case cfg.CDN:
@@ -453,12 +474,62 @@ func (h *Hub) tunnelSpec(g *Group, withFallback bool, groups groupSet, from *Gro
 	if tunnel.TransportUsesTLS(spec.Transport) {
 		spec.Fingerprint = cfg.Fingerprint
 	}
-	if withFallback && cfg.FailoverGroup != 0 && cfg.FailoverGroup != g.ID {
-		if fb := groups[cfg.FailoverGroup]; fb != nil && fb.Type == proto.RoleOut {
-			spec.Fallback = h.tunnelSpec(fb, false, groups, from)
+	if g.OwnerID == 0 && withFallback && cfg.FailoverGroup != 0 && cfg.FailoverGroup != g.ID {
+		if fb := groups[cfg.FailoverGroup]; fb != nil && fb.Type == proto.RoleOut && fb.OwnerID == 0 {
+			spec.Fallback = h.tunnelSpec(fb, false, groups, from, policy)
 		}
 	}
 	return spec
+}
+
+const standaloneTunnelBase int64 = -1_000_000_000
+
+// standaloneTunnelKey 为规则级独立单端分配不会与正常组 ID/链式出口键冲突的负键。
+func standaloneTunnelKey(ruleID int64) int64 { return standaloneTunnelBase - ruleID }
+
+func standaloneTunnelSpec(ruleID int64, st *RuleStandalone, restrict bool) (*proto.TunnelSpec, error) {
+	if st == nil || st.Endpoint == "" {
+		return nil, fmt.Errorf("独立单端配置为空")
+	}
+	spec := &proto.TunnelSpec{
+		GroupID:           standaloneTunnelKey(ruleID),
+		Endpoints:         []string{st.Endpoint},
+		Transport:         st.Transport,
+		Mux:               st.Mux,
+		MuxConns:          st.MuxConns,
+		Key:               st.Key,
+		SNI:               st.SNI,
+		Host:              st.Host,
+		Path:              st.Path,
+		UDPOverTCP:        st.UDPOverTCP,
+		Standalone:        true,
+		RestrictEndpoints: restrict,
+	}
+	if spec.MuxConns <= 0 {
+		spec.MuxConns = 4
+	}
+	if st.Transport == tunnel.TransportWS || st.Transport == tunnel.TransportWSS {
+		spec.Mux = true
+	}
+	if tunnel.TransportUsesTLS(st.Transport) {
+		spec.Fingerprint = st.Fingerprint
+		switch st.CertVerify {
+		case "ca":
+			spec.CertPin = ""
+		case "":
+			pin, err := tunnel.StandaloneCertPin(st.Key)
+			if err != nil {
+				return nil, err
+			}
+			spec.CertPin = pin
+			if spec.SNI == "" {
+				spec.SNI = "localhost"
+			}
+		default:
+			spec.CertPin = st.CertVerify
+		}
+	}
+	return spec, nil
 }
 
 // 入口配置里隧道的键:普通规则用出口组 ID(与 1.0 相同);链式出口的第一跳用它的相反数,
@@ -529,7 +600,7 @@ func (h *Hub) buildInbound(g *Group, all []*Group, policy *rulePolicy) (*proto.I
 	if gc.RevCertPEM != "" {
 		allowed := map[int64]string{}
 		for _, og := range all {
-			if reverseFor(g, og) && og.Config.TunnelKey != "" {
+			if policy.reverseAllowed(g, og) && og.Config.TunnelKey != "" {
 				allowed[og.ID] = og.Config.TunnelKey
 			}
 		}
@@ -537,7 +608,7 @@ func (h *Hub) buildInbound(g *Group, all []*Group, policy *rulePolicy) (*proto.I
 			in.Reverse = &proto.ReverseListen{CertPEM: gc.RevCertPEM, KeyPEM: gc.RevKeyPEM, Groups: allowed}
 		}
 	}
-	rows, err := h.s.reader().Query(`SELECT `+ruleCols+`,u.speed_limit,u.conn_limit,u.ip_limit,u.role,u.plan_id FROM rules r
+	rows, err := h.s.reader().Query(`SELECT `+ruleCols+`,u.speed_limit,u.conn_limit,u.ip_limit,u.id,u.role,u.plan_id,u.max_self_groups FROM rules r
 		JOIN users u ON u.id=r.user_id WHERE r.in_group=? AND r.paused=0 AND `+activeUserSQL+` AND `+ruleWithinQuotaSQL+` ORDER BY r.id`, g.ID, now())
 	if err != nil {
 		return nil, err
@@ -546,7 +617,7 @@ func (h *Hub) buildInbound(g *Group, all []*Group, policy *rulePolicy) (*proto.I
 	for rows.Next() {
 		var us, uc, ui int
 		var owner User
-		r, err := scanRule(rows, &us, &uc, &ui, &owner.Role, &owner.PlanID)
+		r, err := scanRule(rows, &us, &uc, &ui, &owner.ID, &owner.Role, &owner.PlanID, &owner.MaxSelfGroups)
 		if err != nil {
 			return nil, err
 		}
@@ -559,31 +630,43 @@ func (h *Hub) buildInbound(g *Group, all []*Group, policy *rulePolicy) (*proto.I
 			TLS: r.tlsInbound(),
 		}
 		if r.TLSMode != proto.TLSModeParent { // 母规则只负责监听和分流,自己不转发
-			hops, chain, ok := groups.hops(r.OutGroup)
-			// 回源 TLS 由最后一跳执行。经隧道时也告诉入口一声:它据此决定要不要把协商出的 ALPN 带给最后一跳。
+			// 回源 TLS 由最后一跳执行(独立单端时也在入口执行)。经隧道时也告诉入口一声:它据此决定要不要把协商出的 ALPN 带给最后一跳。
 			pr.OriginTLS = r.originTLS()
-			if len(hops) > 0 {
-				var hopIDs []int64
-				for _, hop := range hops {
-					hopIDs = append(hopIDs, hop.ID)
+			if r.Standalone != nil {
+				spec, err := standaloneTunnelSpec(r.ID, r.Standalone, !g.Config.AllowPrivate && !owner.IsAdmin())
+				if err != nil {
+					continue
 				}
-				route, _ := json.Marshal([]any{r.OutGroup, hopIDs, r.Targets, r.ProxyProtocol, chain != nil && chain.Config.ChainMux})
-				pr.RouteFingerprint = fmt.Sprintf("%x", sha256.Sum256(route))
-			}
-			switch {
-			case !ok:
-				continue
-			case len(hops) == 0:
+				pr.OutGroup = spec.GroupID
 				pr.Targets, pr.ProxyProtocol = r.Targets, r.ProxyProtocol
-			case chain == nil:
-				pr.OutGroup = hops[0].ID
-				if in.Tunnels[pr.OutGroup] == nil {
-					in.Tunnels[pr.OutGroup] = h.tunnelSpec(hops[0], true, groups, g)
+				route, _ := json.Marshal([]any{spec, r.Targets, r.ProxyProtocol})
+				pr.RouteFingerprint = fmt.Sprintf("%x", sha256.Sum256(route))
+				in.Tunnels[pr.OutGroup] = spec
+			} else {
+				hops, chain, ok := groups.hops(r.OutGroup)
+				if len(hops) > 0 {
+					var hopIDs []int64
+					for _, hop := range hops {
+						hopIDs = append(hopIDs, hop.ID)
+					}
+					route, _ := json.Marshal([]any{r.OutGroup, hopIDs, r.Targets, r.ProxyProtocol, chain != nil && chain.Config.ChainMux})
+					pr.RouteFingerprint = fmt.Sprintf("%x", sha256.Sum256(route))
 				}
-			default:
-				pr.OutGroup, pr.UDPStream = chainFirstHopKey(hops[0].ID), true
-				if in.Tunnels[pr.OutGroup] == nil {
-					in.Tunnels[pr.OutGroup] = h.tunnelSpec(hops[0], false, groups, g)
+				switch {
+				case !ok:
+					continue
+				case len(hops) == 0:
+					pr.Targets, pr.ProxyProtocol = r.Targets, r.ProxyProtocol
+				case chain == nil:
+					pr.OutGroup = hops[0].ID
+					if in.Tunnels[pr.OutGroup] == nil {
+						in.Tunnels[pr.OutGroup] = h.tunnelSpec(hops[0], true, groups, g, policy)
+					}
+				default:
+					pr.OutGroup, pr.UDPStream = chainFirstHopKey(hops[0].ID), true
+					if in.Tunnels[pr.OutGroup] == nil {
+						in.Tunnels[pr.OutGroup] = h.tunnelSpec(hops[0], false, groups, g, policy)
+					}
 				}
 			}
 		}
@@ -615,7 +698,7 @@ func (h *Hub) buildOutbound(g *Group, all []*Group, policy *rulePolicy) (*proto.
 
 	// 反向隧道:把本组列入反向名单的入口组里,所有开了反向端口的机器
 	for _, ig := range all {
-		if !reverseFor(ig, g) {
+		if !policy.reverseAllowed(ig, g) {
 			continue
 		}
 		nodes, err := listNodes(h.s.reader(), `WHERE group_id=? AND rev_port>0 AND last_seen>?`, ig.ID, now()-nodeRetention)
@@ -653,7 +736,7 @@ func (h *Hub) buildOutbound(g *Group, all []*Group, policy *rulePolicy) (*proto.
 			ids, ph = append(ids, og.ID), ph+",?"
 		}
 	}
-	rows, err := h.s.reader().Query(`SELECT `+ruleCols+`,u.role,u.plan_id FROM rules r JOIN users u ON u.id=r.user_id
+	rows, err := h.s.reader().Query(`SELECT `+ruleCols+`,u.id,u.role,u.plan_id,u.max_self_groups FROM rules r JOIN users u ON u.id=r.user_id
 		WHERE r.out_group IN (`+ph+`) AND r.paused=0 AND r.tls_mode<>'parent' AND `+activeUserSQL+` AND `+ruleWithinQuotaSQL+` ORDER BY r.id`, append(ids, now())...)
 	if err != nil {
 		return nil, err
@@ -661,7 +744,7 @@ func (h *Hub) buildOutbound(g *Group, all []*Group, policy *rulePolicy) (*proto.
 	defer rows.Close()
 	for rows.Next() {
 		var owner User
-		r, err := scanRule(rows, &owner.Role, &owner.PlanID)
+		r, err := scanRule(rows, &owner.ID, &owner.Role, &owner.PlanID, &owner.MaxSelfGroups)
 		if err != nil {
 			return nil, err
 		}
@@ -695,7 +778,7 @@ func (h *Hub) buildOutbound(g *Group, all []*Group, policy *rulePolicy) (*proto.
 				out.Tunnels = map[int64]*proto.TunnelSpec{}
 			}
 			if out.Tunnels[key] == nil {
-				spec := h.tunnelSpec(next, false, groups, nil)
+				spec := h.tunnelSpec(next, false, groups, nil, policy)
 				spec.Mux = chain.Config.ChainMux
 				out.Tunnels[key] = spec
 			}
@@ -1056,7 +1139,7 @@ func ruleOffline(r *Rule, groups groupSet, online map[int64]int) string {
 	if online[r.InGroup] == 0 {
 		return "入口组没有在线节点"
 	}
-	if r.TLSMode == proto.TLSModeParent {
+	if r.TLSMode == proto.TLSModeParent || r.Standalone != nil {
 		return ""
 	}
 	hops, chain, ok := groups.hops(r.OutGroup)

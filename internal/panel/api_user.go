@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/netip"
 	"regexp"
 	"strconv"
 	"strings"
@@ -94,6 +95,8 @@ type tlsPortView struct {
 
 type groupView struct {
 	ID          int64    `json:"id"`
+	OwnerID     int64    `json:"owner_id,omitempty"`
+	WithinQuota bool     `json:"within_quota,omitempty"`
 	Name        string   `json:"name"`
 	Type        string   `json:"type"`
 	Ratio       float64  `json:"ratio"`
@@ -105,9 +108,14 @@ type groupView struct {
 	DisableUDP  bool     `json:"disable_udp"`
 	Blocked     []string `json:"blocked,omitempty"`
 	Transport   string   `json:"transport,omitempty"`
+	UseReverse  bool     `json:"use_reverse,omitempty"`
 	Online      int      `json:"online"`
 	NodeCount   int      `json:"node_count"`
 	TrafficUsed int64    `json:"traffic,omitempty"`
+
+	// 入口组的单端与反向策略
+	SelfOutPolicy    int  `json:"self_out_policy,omitempty"`
+	AllowSelfReverse bool `json:"allow_self_reverse,omitempty"`
 
 	// 入口组的 TLS 入站
 	TLSPolicy    int           `json:"tls_policy"`              // 0 不限制 / 1 只允许 TLS 入站 / 2 只允许子规则
@@ -118,10 +126,16 @@ type groupView struct {
 	ChainHops int `json:"chain_hops,omitempty"` // 跳数
 }
 
-// accessibleFrom 从全部设备组里筛出用户可用的:公开组 + 套餐额外授权的组;管理员可用全部。
+// accessibleFrom 从全部设备组里筛出用户可用的:公开组 + 套餐额外授权的官方组 + 用户自己的自备单端;管理员可用全部官方组与自己名下的单端。
 func (s *Server) accessibleFrom(q dbq, all []*Group, u *User) []*Group {
 	if u.IsAdmin() {
-		return all
+		var out []*Group
+		for _, g := range all {
+			if g.OwnerID == 0 || g.OwnerID == u.ID {
+				out = append(out, g)
+			}
+		}
+		return out
 	}
 	allowed := map[int64]bool{}
 	if u.PlanID != 0 {
@@ -133,7 +147,7 @@ func (s *Server) accessibleFrom(q dbq, all []*Group, u *User) []*Group {
 	}
 	var out []*Group
 	for _, g := range all {
-		if g.Public || allowed[g.ID] {
+		if (g.OwnerID == 0 && (g.Public || allowed[g.ID])) || g.OwnerID == u.ID {
 			out = append(out, g)
 		}
 	}
@@ -157,12 +171,12 @@ func toGroupSet(all []*Group) groupSet {
 }
 
 func (s *Server) handleGroups(w http.ResponseWriter, r *http.Request, u *User) {
-	all, err := listGroups(s.reader())
+	policy, err := loadRulePolicy(s.reader())
 	if err != nil {
 		s.dbErr(w, err)
 		return
 	}
-	gs := toGroupSet(all)
+	all, gs := policy.all, policy.groups
 	nodes, err := listNodes(s.reader(), "")
 	if err != nil {
 		s.dbErr(w, err)
@@ -184,11 +198,18 @@ func (s *Server) handleGroups(w http.ResponseWriter, r *http.Request, u *User) {
 	rows.Close()
 
 	online := s.hub.onlineCount()
+	visible := s.accessibleFrom(s.reader(), all, u)
+	if u.IsAdmin() && r.URL.Query().Get("all") == "1" {
+		visible = all
+	}
 	out := []groupView{}
-	for _, g := range s.accessibleFrom(s.reader(), all, u) {
+	for _, g := range visible {
 		v := groupView{
-			ID: g.ID, Name: g.Name, Type: g.Type, Ratio: g.Ratio, Note: g.Note, Online: online[g.ID],
+			ID: g.ID, OwnerID: g.OwnerID, Name: g.Name, Type: g.Type, Ratio: g.Ratio, Note: g.Note, Online: online[g.ID],
 			AllowedOut: g.Config.AllowedOut, Hosts: []string{}, TLSPorts: []tlsPortView{},
+		}
+		if g.OwnerID > 0 {
+			v.WithinQuota = u.IsAdmin() || policy.selfWithinQuota[g.ID]
 		}
 		for _, n := range nodes {
 			if n.GroupID == g.ID {
@@ -208,6 +229,7 @@ func (s *Server) handleGroups(w http.ResponseWriter, r *http.Request, u *User) {
 				}
 			}
 			v.PortRange, v.DirectMode, v.DisableUDP = g.Config.PortRange, g.Config.DirectMode, g.Config.DisableUDP
+			v.SelfOutPolicy, v.AllowSelfReverse = g.Config.SelfOutPolicy, g.Config.AllowSelfReverse
 			v.Blocked = g.Config.BlockedProtocols
 			v.TLSPolicy, v.AllowedHosts, v.BlockedHosts = g.Config.TLSInboundPolicy, g.Config.AllowedHosts, g.Config.BlockedHosts
 			if ps := tlsPorts[g.ID]; ps != nil {
@@ -215,6 +237,7 @@ func (s *Server) handleGroups(w http.ResponseWriter, r *http.Request, u *User) {
 			}
 		case proto.RoleOut:
 			v.Transport = g.Config.Transport
+			v.UseReverse = g.Config.UseReverse
 			if g.Config.CDN {
 				v.Transport = "ws (CDN)"
 			}
@@ -275,7 +298,7 @@ func (s *Server) handleNodeStatus(w http.ResponseWriter, r *http.Request, u *Use
 				continue
 			}
 			v := nodeView{ID: n.ID, Hostname: n.Hostname, Version: n.Version, LastSeen: n.LastSeen, NodeStatus: s.hub.status(g.ID, n.UID)}
-			if u.IsAdmin() {
+			if u.IsAdmin() || g.OwnerID == u.ID {
 				v.IP = n.IP
 			} else {
 				v.Error = ""
@@ -290,20 +313,21 @@ func (s *Server) handleNodeStatus(w http.ResponseWriter, r *http.Request, u *Use
 // ---- 转发规则 ----
 
 type ruleInput struct {
-	UserID        int64    `json:"user_id"` // 仅管理员可指定
-	Name          string   `json:"name"`
-	InGroup       int64    `json:"in_group"`
-	OutGroup      int64    `json:"out_group"`
-	ListenPort    int      `json:"listen_port"` // 0 = 自动分配;子规则填共享 TLS 端口
-	Proto         string   `json:"proto"`
-	Targets       []string `json:"targets"`
-	LB            string   `json:"lb"`
-	ProxyProtocol int      `json:"proxy_protocol"`
-	SpeedLimit    int      `json:"speed_limit"`
-	ConnLimit     int      `json:"conn_limit"`
-	IPLimit       int      `json:"ip_limit"`
-	TLSMode       string   `json:"tls_mode"`
-	TLS           RuleTLS  `json:"tls"`
+	UserID        int64           `json:"user_id"` // 仅管理员可指定
+	Name          string          `json:"name"`
+	InGroup       int64           `json:"in_group"`
+	OutGroup      int64           `json:"out_group"`
+	ListenPort    int             `json:"listen_port"` // 0 = 自动分配;子规则填共享 TLS 端口
+	Proto         string          `json:"proto"`
+	Targets       []string        `json:"targets"`
+	LB            string          `json:"lb"`
+	ProxyProtocol int             `json:"proxy_protocol"`
+	SpeedLimit    int             `json:"speed_limit"`
+	ConnLimit     int             `json:"conn_limit"`
+	IPLimit       int             `json:"ip_limit"`
+	TLSMode       string          `json:"tls_mode"`
+	TLS           RuleTLS         `json:"tls"`
+	Standalone    *RuleStandalone `json:"standalone,omitempty"`
 }
 
 var hostRe = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9_.-]{0,251}[a-zA-Z0-9])?$`)
@@ -429,6 +453,84 @@ func prepareTLS(r *Rule, in *RuleTLS, ig *Group, old *Rule) error {
 	return nil
 }
 
+var hexPinRe = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+
+// prepareStandalone 校验并规范化独立单端配置。old 非空且未传入新密钥时沿用原密钥。
+func prepareStandalone(r *Rule, in *RuleStandalone, ig *Group, actor *User, old *Rule) error {
+	ep, err := normalizeTarget(in.Endpoint)
+	if err != nil {
+		return fmt.Errorf("独立单端地址无效: %w", err)
+	}
+	if !ig.Config.AllowPrivate && !actor.IsAdmin() {
+		if host, _, err := net.SplitHostPort(ep); err == nil {
+			if ip, err := netip.ParseAddr(host); err == nil && relay.RestrictedAddr(ip) {
+				return errors.New("单端地址不能为内网或本机 IP")
+			}
+		}
+	}
+	tr := strings.ToLower(strings.TrimSpace(in.Transport))
+	if tr == "" {
+		tr = tunnel.TransportTLS
+	}
+	if !tunnel.ValidTransport(tr) {
+		return errors.New("独立单端传输层只能是 tls / wss / http / ws / tcp")
+	}
+	key := strings.TrimSpace(in.Key)
+	if key == "" && old != nil && old.Standalone != nil {
+		key = old.Standalone.Key
+	}
+	if _, err := tunnel.DeriveKeys(key); err != nil {
+		return errors.New("请填写有效的独立单端预共享密钥(32-64 位以上十六进制字符)")
+	}
+	mux := in.Mux
+	if tr == tunnel.TransportWS || tr == tunnel.TransportWSS {
+		mux = true
+	}
+	muxConns := in.MuxConns
+	if muxConns <= 0 {
+		muxConns = 4
+	}
+	muxConns = min(muxConns, 32)
+	sni := strings.ToLower(strings.TrimSpace(in.SNI))
+	if sni != "" && !hostRe.MatchString(sni) {
+		return errors.New("独立单端 SNI 无效")
+	}
+	wsHost := strings.TrimSpace(in.Host)
+	if wsHost != "" && !hostRe.MatchString(wsHost) {
+		return errors.New("独立单端 Host 头无效")
+	}
+	wsPath := strings.TrimSpace(in.Path)
+	if wsPath == "" {
+		wsPath = "/"
+	}
+	if !wsPathRe.MatchString(wsPath) {
+		return errors.New("独立单端请求路径无效:需以 / 开头")
+	}
+	fp := strings.ToLower(strings.TrimSpace(in.Fingerprint))
+	if !tunnel.ValidFingerprint(fp) {
+		return errors.New("独立单端 TLS 指纹无效")
+	}
+	cv := strings.ToLower(strings.TrimSpace(in.CertVerify))
+	if cv != "" && cv != "ca" && !hexPinRe.MatchString(cv) {
+		return errors.New("证书校验只能留空(自动派生)、填 ca(系统 CA),或填 64 位 SHA-256 指纹")
+	}
+	r.Standalone = &RuleStandalone{
+		Endpoint:    ep,
+		Transport:   tr,
+		Key:         key,
+		Mux:         mux,
+		MuxConns:    muxConns,
+		UDPOverTCP:  in.UDPOverTCP,
+		SNI:         sni,
+		Host:        wsHost,
+		Path:        wsPath,
+		Fingerprint: fp,
+		CertVerify:  cv,
+	}
+	r.OutGroup = 0
+	return nil
+}
+
 // prepareRule 校验输入并补全默认值。owner 是规则归属用户,old 为编辑时的原规则。
 func (policy *rulePolicy) prepareRule(q dbq, actor, owner *User, in *ruleInput, old *Rule) (*Rule, error) {
 	r := &Rule{
@@ -489,6 +591,11 @@ func (policy *rulePolicy) prepareRule(q dbq, actor, owner *User, in *ruleInput, 
 	}
 	if isTLS {
 		if err := prepareTLS(r, &in.TLS, ig, old); err != nil {
+			return nil, err
+		}
+	}
+	if !isParent && in.Standalone != nil && (strings.TrimSpace(in.Standalone.Endpoint) != "" || in.OutGroup < 0) {
+		if err := prepareStandalone(r, in.Standalone, ig, actor, old); err != nil {
 			return nil, err
 		}
 	}
@@ -652,11 +759,17 @@ func queryInts(q dbq, query string, args ...any) ([]int, error) {
 func (s *Server) insertRule(q dbq, r *Rule) (int64, error) {
 	tj, _ := json.Marshal(r.Targets)
 	cj, _ := json.Marshal(&r.TLS)
+	sj := "{}"
+	if r.Standalone != nil {
+		if b, err := json.Marshal(r.Standalone); err == nil {
+			sj = string(b)
+		}
+	}
 	t := now()
 	res, err := q.Exec(`INSERT INTO rules(user_id,name,in_group,out_group,listen_port,proto,targets,lb,proxy_protocol,
-		speed_limit,conn_limit,ip_limit,created_at,updated_at,tls_mode,tls_config) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		speed_limit,conn_limit,ip_limit,created_at,updated_at,tls_mode,tls_config,standalone) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		r.UserID, r.Name, r.InGroup, r.OutGroup, r.ListenPort, r.Proto, string(tj), r.LB, r.ProxyProtocol,
-		r.SpeedLimit, r.ConnLimit, r.IPLimit, t, t, r.TLSMode, string(cj))
+		r.SpeedLimit, r.ConnLimit, r.IPLimit, t, t, r.TLSMode, string(cj), sj)
 	if err != nil {
 		return 0, err
 	}
@@ -697,7 +810,7 @@ func (s *Server) handleRuleList(w http.ResponseWriter, r *http.Request, u *User)
 		return
 	}
 
-	q := `SELECT ` + ruleCols + `, u.username,u.role,u.plan_id, (CASE WHEN ` + activeUserSQL + ` THEN 1 ELSE 0 END), ` + ruleWithinQuotaSQL + ` FROM rules r JOIN users u ON u.id=r.user_id`
+	q := `SELECT ` + ruleCols + `, u.id,u.username,u.role,u.plan_id,u.max_self_groups, (CASE WHEN ` + activeUserSQL + ` THEN 1 ELSE 0 END), ` + ruleWithinQuotaSQL + ` FROM rules r JOIN users u ON u.id=r.user_id`
 	args := []any{now()}
 	if !(u.IsAdmin() && r.URL.Query().Get("all") == "1") {
 		q += ` WHERE r.user_id=?`
@@ -715,7 +828,7 @@ func (s *Server) handleRuleList(w http.ResponseWriter, r *http.Request, u *User)
 		var active, withinQuota bool
 		var username string
 		var owner User
-		x, err := scanRule(rows, &username, &owner.Role, &owner.PlanID, &active, &withinQuota)
+		x, err := scanRule(rows, &owner.ID, &username, &owner.Role, &owner.PlanID, &owner.MaxSelfGroups, &active, &withinQuota)
 		if err != nil {
 			s.dbErr(w, err)
 			return
@@ -912,10 +1025,16 @@ func (s *Server) handleRuleUpdate(w http.ResponseWriter, r *http.Request, u *Use
 	}
 	tj, _ := json.Marshal(rule.Targets)
 	cj, _ := json.Marshal(&rule.TLS)
+	sj := "{}"
+	if rule.Standalone != nil {
+		if b, err := json.Marshal(rule.Standalone); err == nil {
+			sj = string(b)
+		}
+	}
 	if _, err := tx.Exec(`UPDATE rules SET name=?,in_group=?,out_group=?,listen_port=?,proto=?,targets=?,lb=?,proxy_protocol=?,
-		speed_limit=?,conn_limit=?,ip_limit=?,updated_at=?,tls_mode=?,tls_config=? WHERE id=?`,
+		speed_limit=?,conn_limit=?,ip_limit=?,updated_at=?,tls_mode=?,tls_config=?,standalone=? WHERE id=?`,
 		rule.Name, rule.InGroup, rule.OutGroup, rule.ListenPort, rule.Proto, string(tj), rule.LB, rule.ProxyProtocol,
-		rule.SpeedLimit, rule.ConnLimit, rule.IPLimit, now(), rule.TLSMode, string(cj), old.ID); err != nil {
+		rule.SpeedLimit, rule.ConnLimit, rule.IPLimit, now(), rule.TLSMode, string(cj), sj, old.ID); err != nil {
 		s.fail(w, http.StatusConflict, "端口冲突,请重试")
 		return
 	}
@@ -1008,14 +1127,20 @@ func (s *Server) handleRuleDiag(w http.ResponseWriter, r *http.Request, u *User)
 		}
 	}
 	hops := s.hub.diag(rule)
-	if !u.IsAdmin() { // 普通用户不展示出口节点的真实地址
+	if !u.IsAdmin() {
+		og := policy.groups[rule.OutGroup]
+		ownSingle := rule.Standalone != nil || (og != nil && og.OwnerID == u.ID)
 		for i := range hops {
-			hops[i].From = "转发节点"
-			hops[i].To = "下一跳"
-			if hops[i].Error != "" {
-				hops[i].Error = "连接失败"
+			if ownSingle {
+				hops[i].From = "入口节点"
+				hops[i].To = "我的单端"
+			} else {
+				hops[i].From = "转发节点"
+				hops[i].To = "下一跳"
+				if hops[i].Error != "" {
+					hops[i].Error = "连接失败"
+				}
 			}
-
 		}
 	}
 	s.ok(w, H{"hops": hops})
@@ -1024,10 +1149,11 @@ func (s *Server) handleRuleDiag(w http.ResponseWriter, r *http.Request, u *User)
 // handleRuleBatch 批量导入。每行一条:名称#监听端口#目标地址#目标端口(监听端口留空 = 自动分配)。
 func (s *Server) handleRuleBatch(w http.ResponseWriter, r *http.Request, u *User) {
 	var in struct {
-		InGroup  int64  `json:"in_group"`
-		OutGroup int64  `json:"out_group"`
-		Proto    string `json:"proto"`
-		Text     string `json:"text"`
+		InGroup    int64           `json:"in_group"`
+		OutGroup   int64           `json:"out_group"`
+		Proto      string          `json:"proto"`
+		Text       string          `json:"text"`
+		Standalone *RuleStandalone `json:"standalone,omitempty"`
 	}
 	if err := bind(r, &in); err != nil {
 		s.fail(w, 400, err.Error())
@@ -1081,6 +1207,7 @@ func (s *Server) handleRuleBatch(w http.ResponseWriter, r *http.Request, u *User
 		ri := ruleInput{
 			Name: f[0], InGroup: in.InGroup, OutGroup: in.OutGroup, ListenPort: port, Proto: in.Proto,
 			Targets: []string{net.JoinHostPort(strings.TrimSpace(f[2]), strings.TrimSpace(f[3]))},
+			Standalone: in.Standalone,
 		}
 		rule, err := policy.prepareRule(tx, u, owner, &ri, nil)
 		if err == nil {

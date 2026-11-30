@@ -105,16 +105,17 @@ func (s *Server) handleAdminUsers(w http.ResponseWriter, r *http.Request, u *Use
 }
 
 type userInput struct {
-	Username     *string `json:"username"`
-	Password     *string `json:"password"`
-	Role         *string `json:"role"`
-	Balance      *int64  `json:"balance"`
-	PlanID       *int64  `json:"plan_id"`
-	TrafficQuota *int64  `json:"traffic_quota"`
-	TrafficUsed  *int64  `json:"traffic_used"`
-	ExpireAt     *int64  `json:"expire_at"`
-	MaxRules     *int    `json:"max_rules"`
-	SpeedLimit   *int    `json:"speed_limit"`
+	Username      *string `json:"username"`
+	Password      *string `json:"password"`
+	Role          *string `json:"role"`
+	Balance       *int64  `json:"balance"`
+	PlanID        *int64  `json:"plan_id"`
+	TrafficQuota  *int64  `json:"traffic_quota"`
+	TrafficUsed   *int64  `json:"traffic_used"`
+	ExpireAt      *int64  `json:"expire_at"`
+	MaxRules      *int    `json:"max_rules"`
+	MaxSelfGroups *int    `json:"max_self_groups"`
+	SpeedLimit    *int    `json:"speed_limit"`
 	ConnLimit    *int    `json:"conn_limit"`
 	IPLimit      *int    `json:"ip_limit"`
 	AutoRenew    *bool   `json:"auto_renew"`
@@ -230,6 +231,9 @@ func updateUser(tx *sql.Tx, actor *User, id int64, in *userInput) error {
 	if in.MaxRules != nil {
 		set("max_rules", max(*in.MaxRules, 0))
 	}
+	if in.MaxSelfGroups != nil {
+		set("max_self_groups", max(*in.MaxSelfGroups, 0))
+	}
 	if in.SpeedLimit != nil {
 		set("speed_limit", max(*in.SpeedLimit, 0))
 	}
@@ -312,6 +316,15 @@ func (s *Server) handleAdminUserDelete(w http.ResponseWriter, r *http.Request, u
 		s.fail(w, 400, fmt.Sprintf("该用户创建的共享 TLS 端口下还有其他用户的 %d 条子规则,请先处理这些规则", orphans))
 		return
 	}
+	var ownedGroups []int64
+	if rows, err := s.reader().Query(`SELECT id FROM device_groups WHERE owner_id=?`, id); err == nil {
+		for rows.Next() {
+			var gid int64
+			rows.Scan(&gid)
+			ownedGroups = append(ownedGroups, gid)
+		}
+		rows.Close()
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		s.dbErr(w, err)
@@ -319,11 +332,16 @@ func (s *Server) handleAdminUserDelete(w http.ResponseWriter, r *http.Request, u
 	}
 	defer tx.Rollback()
 	tx.Exec(`DELETE FROM rules WHERE user_id=?`, id)
+	tx.Exec(`DELETE FROM nodes WHERE group_id IN (SELECT id FROM device_groups WHERE owner_id=?)`, id)
+	tx.Exec(`DELETE FROM device_groups WHERE owner_id=?`, id)
 	tx.Exec(`DELETE FROM traffic_hourly WHERE user_id=?`, id)
 	tx.Exec(`DELETE FROM users WHERE id=?`, id)
 	if err := tx.Commit(); err != nil {
 		s.dbErr(w, err)
 		return
+	}
+	for _, gid := range ownedGroups {
+		s.hub.kickGroup(gid)
 	}
 	s.hub.Dirty()
 	s.ok(w, H{"ok": true})
@@ -374,10 +392,23 @@ func (s *Server) handleAdminGroups(w http.ResponseWriter, r *http.Request, u *Us
 	nodeN := count(`SELECT group_id, COUNT(*) FROM nodes GROUP BY group_id`)
 	ruleIn := count(`SELECT in_group, COUNT(*) FROM rules GROUP BY in_group`)
 	ruleOut := count(`SELECT out_group, COUNT(*) FROM rules WHERE out_group<>0 GROUP BY out_group`)
+	owners := map[int64]string{}
+	if urows, err := s.reader().Query(`SELECT id, username FROM users`); err == nil {
+		for urows.Next() {
+			var id int64
+			var name string
+			urows.Scan(&id, &name)
+			owners[id] = name
+		}
+		urows.Close()
+	}
 	out := []adminGroupView{}
 	for _, g := range groups {
 		g.Token = ""
 		g.Config.TunnelKey, g.Config.KeyPEM, g.Config.RevKeyPEM = "", "", ""
+		if g.OwnerID > 0 {
+			g.OwnerName = owners[g.OwnerID]
+		}
 		v := adminGroupView{
 			Group: g, Online: online[g.ID], NodeCount: nodeN[g.ID], RuleCount: ruleIn[g.ID] + ruleOut[g.ID],
 		}
@@ -459,6 +490,11 @@ func normalizeGroup(in *groupInput, old *Group, gs groupSet) error {
 		c, err = normalizeInGroup(&in.Config, old)
 	case proto.RoleOut:
 		c, err = normalizeOutGroup(&in.Config, old)
+		if err == nil && c.FailoverGroup != 0 {
+			if fb := gs[c.FailoverGroup]; fb != nil && fb.OwnerID != 0 {
+				return errors.New("故障转移组不能是用户自备单端")
+			}
+		}
 	case proto.RoleChain:
 		c, err = normalizeChain(&in.Config, gs)
 	default:
@@ -498,6 +534,7 @@ func normalizeInGroup(in *GroupConfig, old *Group) (GroupConfig, error) {
 		DisableUDP: in.DisableUDP, AllowPrivate: in.AllowPrivate,
 		TLSInboundPolicy: in.TLSInboundPolicy, TLSRejectEmptySNI: in.TLSRejectEmptySNI,
 		ReverseGroups: uniqueIDs(in.ReverseGroups), ReverseSNI: strings.ToLower(strings.TrimSpace(in.ReverseSNI)), ReverseConns: in.ReverseConns,
+		AllowSelfReverse: in.AllowSelfReverse, SelfOutPolicy: in.SelfOutPolicy,
 	}
 	c.RevCertPEM, c.RevKeyPEM = pemPair(in.RevCertPEM, in.RevKeyPEM)
 	c.MaxFail, c.FailTimeout = failoverDefaults(in.MaxFail, in.FailTimeout)
@@ -509,6 +546,12 @@ func normalizeInGroup(in *GroupConfig, old *Group) (GroupConfig, error) {
 	}
 	if c.DirectMode < 0 || c.DirectMode > 2 {
 		return c, errors.New("直出策略无效")
+	}
+	if c.SelfOutPolicy < 0 || c.SelfOutPolicy > 2 {
+		return c, errors.New("单端策略无效")
+	}
+	if c.DirectMode == 2 && c.SelfOutPolicy == 2 {
+		return c, errors.New("“只允许直接转发”和“仅允许使用单端”不能同时开启")
 	}
 	for _, p := range c.BlockedProtocols {
 		if p != "http" && p != "tls" && p != "socks" {
@@ -541,7 +584,7 @@ func normalizeInGroup(in *GroupConfig, old *Group) (GroupConfig, error) {
 			return c, fmt.Errorf("反向隧道的证书或私钥无效: %v", err)
 		}
 		c.RevCertPin = tunnel.CertPin(&cert)
-	case len(c.ReverseGroups) > 0:
+	case len(c.ReverseGroups) > 0 || c.AllowSelfReverse:
 		name := c.ReverseSNI
 		if name == "" {
 			name = randomHostname()
@@ -638,8 +681,8 @@ func normalizeChain(in *GroupConfig, gs groupSet) (GroupConfig, error) {
 		if containsID(c.ChainHops[:i], id) {
 			return c, errors.New("链式出口里同一个出口组只能出现一次")
 		}
-		if hg := gs[id]; hg == nil || hg.Type != proto.RoleOut {
-			return c, fmt.Errorf("第 %d 跳不是一个出口组", i+1)
+		if hg := gs[id]; hg == nil || hg.Type != proto.RoleOut || hg.OwnerID != 0 {
+			return c, fmt.Errorf("第 %d 跳不是公共出口组", i+1)
 		}
 	}
 	return c, nil
@@ -727,7 +770,12 @@ func (s *Server) handleAdminGroupUpdate(w http.ResponseWriter, r *http.Request, 
 		s.dbErr(w, err)
 		return
 	}
-	if err := normalizeGroup(&in, keyMaterialBase(old, body), toGroupSet(all)); err != nil {
+	if old.OwnerID != 0 {
+		if err := normalizeSingleGroup(&in, keyMaterialBase(old, body), true); err != nil {
+			s.fail(w, 400, err.Error())
+			return
+		}
+	} else if err := normalizeGroup(&in, keyMaterialBase(old, body), toGroupSet(all)); err != nil {
 		s.fail(w, 400, err.Error())
 		return
 	}
@@ -868,8 +916,8 @@ func (s *Server) handleAdminPlanSave(w http.ResponseWriter, r *http.Request, u *
 		return
 	}
 	p.Name = strings.TrimSpace(p.Name)
-	if p.Name == "" || p.Price < 0 || p.Traffic < 0 || p.Days < 0 || p.MaxRules < 0 {
-		s.fail(w, 400, "套餐名称不能为空,价格、流量、天数、规则数不能为负")
+	if p.Name == "" || p.Price < 0 || p.Traffic < 0 || p.Days < 0 || p.MaxRules < 0 || p.MaxSelfGroups < 0 {
+		s.fail(w, 400, "套餐名称不能为空,价格、流量、天数、规则数、自备单端上限不能为负")
 		return
 	}
 	if p.Groups == nil {
@@ -879,12 +927,12 @@ func (s *Server) handleAdminPlanSave(w http.ResponseWriter, r *http.Request, u *
 	id := pathID(r)
 	var err error
 	if id == 0 {
-		_, err = s.db.Exec(`INSERT INTO plans(name,description,price,traffic,days,max_rules,speed_limit,conn_limit,ip_limit,groups,hidden,sort,created_at)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, p.Name, p.Description, p.Price, p.Traffic, p.Days, p.MaxRules,
+		_, err = s.db.Exec(`INSERT INTO plans(name,description,price,traffic,days,max_rules,max_self_groups,speed_limit,conn_limit,ip_limit,groups,hidden,sort,created_at)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, p.Name, p.Description, p.Price, p.Traffic, p.Days, p.MaxRules, p.MaxSelfGroups,
 			p.SpeedLimit, p.ConnLimit, p.IPLimit, string(gj), p.Hidden, p.Sort, now())
 	} else {
-		_, err = s.db.Exec(`UPDATE plans SET name=?,description=?,price=?,traffic=?,days=?,max_rules=?,speed_limit=?,conn_limit=?,
-			ip_limit=?,groups=?,hidden=?,sort=? WHERE id=?`, p.Name, p.Description, p.Price, p.Traffic, p.Days, p.MaxRules,
+		_, err = s.db.Exec(`UPDATE plans SET name=?,description=?,price=?,traffic=?,days=?,max_rules=?,max_self_groups=?,speed_limit=?,conn_limit=?,
+			ip_limit=?,groups=?,hidden=?,sort=? WHERE id=?`, p.Name, p.Description, p.Price, p.Traffic, p.Days, p.MaxRules, p.MaxSelfGroups,
 			p.SpeedLimit, p.ConnLimit, p.IPLimit, string(gj), p.Hidden, p.Sort, id)
 	}
 	if err != nil {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -92,6 +93,9 @@ func newClient(spec *proto.TunnelSpec, o ClientOpts, withFallback bool) (*Client
 	}
 	c.ds = &dialSpec{cdn: spec.CDN, transport: spec.Transport, host: spec.Host, path: path, keys: keys, now: o.Now}
 	c.ds.nd = net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}
+	if spec.RestrictEndpoints {
+		c.ds.nd.ControlContext = relay.RestrictedControl
+	}
 	switch spec.Transport {
 	case TransportTLS:
 		alpn := []string{"h2", "http/1.1"}
@@ -284,11 +288,57 @@ func (c *Client) OpenUDP(ctx context.Context, ruleID uint32, src netip.AddrPort,
 	if len(cands) == 0 {
 		return nil, errors.New("出口组没有可用节点")
 	}
-	raddr, err := net.ResolveUDPAddr("udp", cands[0].Addr)
+	raddr, err := c.resolveUDPAddr(ctx, cands[0].Addr)
 	if err != nil {
 		return nil, err
 	}
 	return dialNativeUDP(ctx, raddr, c.keys, ruleID)
+}
+
+// OpenStandaloneUDP 为独立单端 UDP 会话建立上游,并在隧道流或原生 DTLS UDP 中携带目标地址。
+func (c *Client) OpenStandaloneUDP(ctx context.Context, ruleID uint32, src netip.AddrPort, target string, forceStream bool) (relay.Upstream, error) {
+	if target == "" || len(target) > maxTargetLen {
+		return nil, errors.New("独立单端目标地址无效")
+	}
+	if forceStream || c.Spec.Reverse || c.Spec.UDPOverTCP || c.Spec.Transport == TransportWS || c.Spec.Transport == TransportWSS {
+		conn, done, err := c.Open(ctx, StreamHeader{Cmd: CmdUDP, RuleID: ruleID, Src: src, Target: target})
+		if err != nil {
+			return nil, err
+		}
+		return &streamUDP{StreamUpstream: relay.NewStreamUpstream(conn), done: done}, nil
+	}
+	if c.fallback != nil && c.bal.AllDown() {
+		return c.fallback.OpenStandaloneUDP(ctx, ruleID, src, target, false)
+	}
+	cands := c.bal.Candidates(0)
+	if len(cands) == 0 {
+		return nil, errors.New("独立单端没有可用节点")
+	}
+	raddr, err := c.resolveUDPAddr(ctx, cands[0].Addr)
+	if err != nil {
+		return nil, err
+	}
+	return dialStandaloneNativeUDP(ctx, raddr, c.keys, target)
+}
+
+func (c *Client) resolveUDPAddr(ctx context.Context, ep string) (*net.UDPAddr, error) {
+	host, portStr, err := net.SplitHostPort(ep)
+	if err != nil {
+		return nil, err
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return nil, errors.New("对端端口无效")
+	}
+	addrs, err := relay.Resolve(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	addr := addrs[0]
+	if c.Spec.RestrictEndpoints && relay.RestrictedAddr(addr) {
+		return nil, relay.ErrPrivateTarget
+	}
+	return &net.UDPAddr{IP: net.IP(addr.AsSlice()), Port: port}, nil
 }
 
 // Endpoints 返回出口节点地址列表(诊断用);反向隧道没有可拨的地址。

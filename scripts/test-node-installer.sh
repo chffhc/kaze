@@ -87,4 +87,12 @@ install_node busy; touch /tmp/stop-fails
 if uninstall_node busy; then exit 1; fi
 test -f /opt/busy/env && test -f /etc/systemd/system/busy.service || exit 1
 echo 'PASS failed service stop leaves files intact'
+bash /installer -n stand -u https://test.invalid --standalone --port 8443 --transport tls --key 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef >/dev/null
+grep -Fxq 'KAZE_STANDALONE=1' /opt/stand/env
+grep -Fq -- '-standalone' /etc/systemd/system/stand.service
+touch /opt/stand/kaze-standalone.json
+uninstall_node stand
+test ! -e /opt/stand && test ! -e /etc/systemd/system/stand.service || exit 1
+reject bash /installer -n badst -u https://test.invalid --standalone --transport quic
+echo 'PASS standalone install, cleanup and validation'
 TESTS

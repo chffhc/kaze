@@ -58,9 +58,9 @@ func applyPlan(tx dbq, u *User, p *Plan) error {
 		}
 		expire = base + int64(p.Days)*86400
 	}
-	return shopWriteOne(tx, `UPDATE users SET plan_id=?, traffic_quota=?, traffic_used=0, expire_at=?, max_rules=?,
+	return shopWriteOne(tx, `UPDATE users SET plan_id=?, traffic_quota=?, traffic_used=0, expire_at=?, max_rules=?, max_self_groups=?,
 		speed_limit=?, conn_limit=?, ip_limit=? WHERE id=?`,
-		p.ID, p.Traffic, expire, p.MaxRules, p.SpeedLimit, p.ConnLimit, p.IPLimit, u.ID)
+		p.ID, p.Traffic, expire, p.MaxRules, p.MaxSelfGroups, p.SpeedLimit, p.ConnLimit, p.IPLimit, u.ID)
 }
 
 // purchase 用余额购买套餐(购买与自动续费共用)。

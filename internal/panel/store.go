@@ -22,7 +22,8 @@ import (
 //	2      1.1.0:rules 增加 TLS 入站字段,端口唯一性改为"子规则除外"的部分唯一索引;nodes 增加 rev_port
 //	3      增加流量上报游标和未归属流量表
 //	4      保留删除和移组规则的计费归属
-const schemaVersion = 4
+//	5      增加单端支持:套餐/用户自备单端限额、私有设备组归属、独立单端规则配置
+const schemaVersion = 5
 
 const ruleBillingDDL = `
 CREATE TABLE IF NOT EXISTS rule_billing_history (
@@ -74,8 +75,9 @@ CREATE TABLE IF NOT EXISTS users (
   traffic_quota INTEGER NOT NULL DEFAULT 0,
   traffic_used  INTEGER NOT NULL DEFAULT 0,
   expire_at     INTEGER NOT NULL DEFAULT 0,
-  max_rules     INTEGER NOT NULL DEFAULT 0,
-  speed_limit   INTEGER NOT NULL DEFAULT 0,
+  max_rules       INTEGER NOT NULL DEFAULT 0,
+  max_self_groups INTEGER NOT NULL DEFAULT 0,
+  speed_limit     INTEGER NOT NULL DEFAULT 0,
   conn_limit    INTEGER NOT NULL DEFAULT 0,
   ip_limit      INTEGER NOT NULL DEFAULT 0,
   auto_renew    INTEGER NOT NULL DEFAULT 0,
@@ -86,6 +88,7 @@ CREATE TABLE IF NOT EXISTS users (
 );
 CREATE TABLE IF NOT EXISTS device_groups (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  owner_id   INTEGER NOT NULL DEFAULT 0,
   name       TEXT NOT NULL,
   type       TEXT NOT NULL,
   token      TEXT NOT NULL UNIQUE,
@@ -120,9 +123,10 @@ CREATE TABLE IF NOT EXISTS plans (
   description TEXT NOT NULL DEFAULT '',
   price       INTEGER NOT NULL DEFAULT 0,
   traffic     INTEGER NOT NULL DEFAULT 0,
-  days        INTEGER NOT NULL DEFAULT 30,
-  max_rules   INTEGER NOT NULL DEFAULT 10,
-  speed_limit INTEGER NOT NULL DEFAULT 0,
+  days            INTEGER NOT NULL DEFAULT 30,
+  max_rules       INTEGER NOT NULL DEFAULT 10,
+  max_self_groups INTEGER NOT NULL DEFAULT 0,
+  speed_limit     INTEGER NOT NULL DEFAULT 0,
   conn_limit  INTEGER NOT NULL DEFAULT 0,
   ip_limit    INTEGER NOT NULL DEFAULT 0,
   groups      TEXT NOT NULL DEFAULT '[]',
@@ -193,7 +197,8 @@ func rulesDDL(table string) string {
   created_at     INTEGER NOT NULL,
   updated_at     INTEGER NOT NULL,
   tls_mode       TEXT NOT NULL DEFAULT '',
-  tls_config     TEXT NOT NULL DEFAULT '{}'
+  tls_config     TEXT NOT NULL DEFAULT '{}',
+  standalone     TEXT NOT NULL DEFAULT '{}'
 );`
 }
 
@@ -224,7 +229,7 @@ func openDB(dir string) (*sql.DB, error) {
 	if err = file.Close(); err != nil {
 		return nil, err
 	}
-	for _, suffix := range []string{"-wal", "-shm", ".v1.bak", ".v2.bak", ".v3.bak"} {
+	for _, suffix := range []string{"-wal", "-shm", ".v1.bak", ".v2.bak", ".v3.bak", ".v4.bak"} {
 		if err := os.Chmod(path+suffix, 0600); err != nil && !os.IsNotExist(err) {
 			return nil, err
 		}
@@ -263,7 +268,7 @@ func migrate(db *sql.DB, dir string) error {
 			return err
 		}
 		defer tx.Rollback()
-		if _, err := tx.Exec(schemaBase + rulesDDL("rules") + rulesIndexes + ruleBillingDDL + fmt.Sprintf("PRAGMA user_version = %d;", schemaVersion)); err != nil {
+		if _, err := tx.Exec(schemaBase + rulesDDL("rules") + rulesIndexes + ruleBillingDDL + `CREATE INDEX IF NOT EXISTS idx_groups_owner ON device_groups(owner_id);` + fmt.Sprintf("PRAGMA user_version = %d;", schemaVersion)); err != nil {
 			return fmt.Errorf("初始化数据库失败: %w", err)
 		}
 		return tx.Commit()
@@ -303,12 +308,36 @@ func migrate(db *sql.DB, dir string) error {
 	return nil
 }
 
+func ensureV5Columns(tx *sql.Tx) error {
+	for _, col := range []struct{ table, name, def string }{
+		{"users", "max_self_groups", "INTEGER NOT NULL DEFAULT 0"},
+		{"plans", "max_self_groups", "INTEGER NOT NULL DEFAULT 0"},
+		{"device_groups", "owner_id", "INTEGER NOT NULL DEFAULT 0"},
+		{"rules", "standalone", "TEXT NOT NULL DEFAULT '{}'"},
+	} {
+		var has int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('`+col.table+`') WHERE name=?`, col.name).Scan(&has); err != nil {
+			return err
+		}
+		if has == 0 {
+			if _, err := tx.Exec(`ALTER TABLE ` + col.table + ` ADD COLUMN ` + col.name + ` ` + col.def); err != nil {
+				return err
+			}
+		}
+	}
+	_, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_groups_owner ON device_groups(owner_id)`)
+	return err
+}
+
 func migrateLedger(db *sql.DB) error {
 	tx, err := db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if err := ensureV5Columns(tx); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(trafficDDL + ruleBillingDDL + fmt.Sprintf("PRAGMA user_version = %d", schemaVersion)); err != nil {
 		return err
 	}
@@ -358,6 +387,9 @@ func migrateV2(db *sql.DB) error {
 			return err
 		}
 	}
+	if err := ensureV5Columns(tx); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion)); err != nil {
 		return err
 	}
@@ -370,24 +402,26 @@ func now() int64 { return time.Now().Unix() }
 
 // User 是面板用户。
 type User struct {
-	ID           int64  `json:"id"`
-	Username     string `json:"username"`
-	Role         string `json:"role"`
-	Balance      int64  `json:"balance"` // 分
-	PlanID       int64  `json:"plan_id"`
-	PlanName     string `json:"plan_name"`
-	TrafficQuota int64  `json:"traffic_quota"` // 字节
-	TrafficUsed  int64  `json:"traffic_used"`
-	ExpireAt     int64  `json:"expire_at"` // Unix 秒,0 = 不过期
-	MaxRules     int    `json:"max_rules"`
-	SpeedLimit   int    `json:"speed_limit"` // Mbps
-	ConnLimit    int    `json:"conn_limit"`
-	IPLimit      int    `json:"ip_limit"`
-	AutoRenew    bool   `json:"auto_renew"`
-	Banned       bool   `json:"banned"`
-	Note         string `json:"note,omitempty"`
-	CreatedAt    int64  `json:"created_at"`
-	RuleCount    int    `json:"rule_count"`
+	ID             int64  `json:"id"`
+	Username       string `json:"username"`
+	Role           string `json:"role"`
+	Balance        int64  `json:"balance"` // 分
+	PlanID         int64  `json:"plan_id"`
+	PlanName       string `json:"plan_name"`
+	TrafficQuota   int64  `json:"traffic_quota"` // 字节
+	TrafficUsed    int64  `json:"traffic_used"`
+	ExpireAt       int64  `json:"expire_at"` // Unix 秒,0 = 不过期
+	MaxRules       int    `json:"max_rules"`
+	MaxSelfGroups  int    `json:"max_self_groups"`
+	SpeedLimit     int    `json:"speed_limit"` // Mbps
+	ConnLimit      int    `json:"conn_limit"`
+	IPLimit        int    `json:"ip_limit"`
+	AutoRenew      bool   `json:"auto_renew"`
+	Banned         bool   `json:"banned"`
+	Note           string `json:"note,omitempty"`
+	CreatedAt      int64  `json:"created_at"`
+	RuleCount      int    `json:"rule_count"`
+	SelfGroupCount int    `json:"self_group_count"`
 
 	password string
 	tokenVer int64
@@ -415,7 +449,8 @@ const activeUserSQL = `u.banned=0 AND (u.role='admin' OR ((u.expire_at=0 OR u.ex
 
 const userCols = `u.id,u.username,u.password,u.role,u.balance,u.plan_id,u.traffic_quota,u.traffic_used,u.expire_at,
 u.max_rules,u.speed_limit,u.conn_limit,u.ip_limit,u.auto_renew,u.banned,u.note,u.token_ver,u.created_at,
-COALESCE((SELECT name FROM plans WHERE id=u.plan_id),''),(SELECT COUNT(*) FROM rules WHERE user_id=u.id)`
+COALESCE((SELECT name FROM plans WHERE id=u.plan_id),''),(SELECT COUNT(*) FROM rules WHERE user_id=u.id),
+u.max_self_groups,(SELECT COUNT(*) FROM device_groups WHERE owner_id=u.id)`
 
 type scanner interface{ Scan(dest ...any) error }
 
@@ -423,7 +458,7 @@ func scanUser(r scanner) (*User, error) {
 	u := &User{}
 	err := r.Scan(&u.ID, &u.Username, &u.password, &u.Role, &u.Balance, &u.PlanID, &u.TrafficQuota, &u.TrafficUsed,
 		&u.ExpireAt, &u.MaxRules, &u.SpeedLimit, &u.ConnLimit, &u.IPLimit, &u.AutoRenew, &u.Banned, &u.Note,
-		&u.tokenVer, &u.CreatedAt, &u.PlanName, &u.RuleCount)
+		&u.tokenVer, &u.CreatedAt, &u.PlanName, &u.RuleCount, &u.MaxSelfGroups, &u.SelfGroupCount)
 	return u, err
 }
 
@@ -456,9 +491,13 @@ type GroupConfig struct {
 	TLSRejectEmptySNI bool `json:"tls_reject_empty_sni"` // TLS 入站拒绝不带 SNI 的握手
 
 	// —— 入口组:反向隧道(出口主动连入本组里以 -rev-port 启动的机器)——
-	ReverseGroups []int64 `json:"reverse_groups"` // 走反向隧道的出口组;[0] = 全部,[0,3,4] = 除 3、4 以外的全部
-	ReverseSNI    string  `json:"reverse_sni"`    // 出口拨入时使用的 TLS SNI
-	ReverseConns  int     `json:"reverse_conns"`  // 每台出口到每台入口保持的连接数
+	ReverseGroups    []int64 `json:"reverse_groups"`               // 走反向隧道的出口组;[0] = 全部,[0,3,4] = 除 3、4 以外的全部
+	ReverseSNI       string  `json:"reverse_sni"`                  // 出口拨入时使用的 TLS SNI
+	ReverseConns     int     `json:"reverse_conns"`                // 每台出口到每台入口保持的连接数
+	AllowSelfReverse bool    `json:"allow_self_reverse,omitempty"` // 允许用户的自备单端通过反向隧道连入
+
+	// —— 入口组:单端策略 ——
+	SelfOutPolicy int `json:"self_out_policy,omitempty"` // 0 允许使用单端 / 1 禁止使用单端 / 2 只允许使用单端(自备/独立)
 
 	// —— 通用 ——
 	AllowPrivate bool `json:"allow_private"` // 允许转发目标为内网/本机地址
@@ -478,6 +517,7 @@ type GroupConfig struct {
 	UDPOverTCP    bool   `json:"udp_over_tcp"`   // UDP 封装进隧道流
 	FailoverGroup int64  `json:"failover_group"` // 出口故障转移组
 	Fingerprint   string `json:"fingerprint"`    // tls / wss 握手模拟的浏览器指纹(utls),空 = 不伪装
+	UseReverse    bool   `json:"use_reverse,omitempty"` // 用户自备单端:通过反向隧道接入支持反向的入口组
 
 	// —— 链式出口 ——
 	ChainHops []int64 `json:"chain_hops"` // 依次经过的出口组(2~3 个)
@@ -511,6 +551,8 @@ func matchGroupList(list []int64, id int64) bool {
 // 链式出口没有自己的机器,它把 2~3 个出口组串成一条用户可选的线路。
 type Group struct {
 	ID        int64       `json:"id"`
+	OwnerID   int64       `json:"owner_id,omitempty"` // >0 表示用户自备单端组
+	OwnerName string      `json:"owner_name,omitempty"`
 	Name      string      `json:"name"`
 	Type      string      `json:"type"` // in | out | chain
 	Token     string      `json:"token,omitempty"`
@@ -523,12 +565,12 @@ type Group struct {
 	CreatedAt int64       `json:"created_at"`
 }
 
-const groupCols = `id,name,type,token,ratio,public,sort,note,config,traffic,created_at`
+const groupCols = `id,owner_id,name,type,token,ratio,public,sort,note,config,traffic,created_at`
 
 func scanGroup(r scanner) (*Group, error) {
 	g := &Group{}
 	var cfg string
-	if err := r.Scan(&g.ID, &g.Name, &g.Type, &g.Token, &g.Ratio, &g.Public, &g.Sort, &g.Note, &cfg, &g.Traffic, &g.CreatedAt); err != nil {
+	if err := r.Scan(&g.ID, &g.OwnerID, &g.Name, &g.Type, &g.Token, &g.Ratio, &g.Public, &g.Sort, &g.Note, &cfg, &g.Traffic, &g.CreatedAt); err != nil {
 		return nil, err
 	}
 	json.Unmarshal([]byte(cfg), &g.Config)
@@ -622,11 +664,28 @@ type Rule struct {
 	UpdatedAt     int64    `json:"updated_at"`
 
 	// TLS 入站:"" 普通规则 / tls 独占端口 / parent 母规则 / child 子规则(listen_port 是母规则的端口)
-	TLSMode string  `json:"tls_mode"`
-	TLS     RuleTLS `json:"tls"`
+	TLSMode    string          `json:"tls_mode"`
+	TLS        RuleTLS         `json:"tls"`
+	Standalone *RuleStandalone `json:"standalone,omitempty"` // 非空时走独立单端(不经面板托管的出口)
 
 	Status string `json:"status"` // ok / paused / inactive / offline / error
 	Error  string `json:"error,omitempty"`
+}
+
+// RuleStandalone 是规则级独立单端连接配置。
+type RuleStandalone struct {
+	Endpoint    string `json:"endpoint"`
+	Transport   string `json:"transport"`             // tls | wss | http | ws | tcp
+	Key         string `json:"key,omitempty"`         // hex 预共享密钥(不通过接口返回)
+	HasKey      bool   `json:"has_key,omitempty"`     // 仅接口输出:已保存密钥
+	Mux         bool   `json:"mux"`
+	MuxConns    int    `json:"mux_conns"`
+	UDPOverTCP  bool   `json:"udp_over_tcp"`
+	SNI         string `json:"sni,omitempty"`
+	Host        string `json:"host,omitempty"`
+	Path        string `json:"path,omitempty"`
+	Fingerprint string `json:"fingerprint,omitempty"`
+	CertVerify  string `json:"cert_verify,omitempty"` // ""(按密钥派生 spki) | "ca" | 64位证书 sha256 pin
 }
 
 // RuleTLS 是规则的 TLS 入站设置。
@@ -641,10 +700,16 @@ type RuleTLS struct {
 	OriginVerify bool     `json:"origin_verify"`
 }
 
-// redact 去掉不应通过接口返回的私钥。
+// redact 去掉不应通过接口返回的私钥与单端密钥。
 func (r *Rule) redact() *Rule {
 	r.TLS.HasKey = r.TLS.KeyPEM != ""
 	r.TLS.KeyPEM = ""
+	if r.Standalone != nil {
+		st := *r.Standalone
+		st.HasKey = st.Key != ""
+		st.Key = ""
+		r.Standalone = &st
+	}
 	return r
 }
 
@@ -665,19 +730,25 @@ func (r *Rule) tlsInbound() *proto.TLSInbound {
 }
 
 const ruleCols = `r.id,r.user_id,r.name,r.in_group,r.out_group,r.listen_port,r.proto,r.targets,r.lb,r.proxy_protocol,
-r.speed_limit,r.conn_limit,r.ip_limit,r.paused,r.traffic_up,r.traffic_down,r.created_at,r.updated_at,r.tls_mode,r.tls_config`
+r.speed_limit,r.conn_limit,r.ip_limit,r.paused,r.traffic_up,r.traffic_down,r.created_at,r.updated_at,r.tls_mode,r.tls_config,r.standalone`
 
 func scanRule(r scanner, extra ...any) (*Rule, error) {
 	x := &Rule{}
-	var targets, tlsCfg string
+	var targets, tlsCfg, stCfg string
 	dest := []any{&x.ID, &x.UserID, &x.Name, &x.InGroup, &x.OutGroup, &x.ListenPort, &x.Proto, &targets, &x.LB,
 		&x.ProxyProtocol, &x.SpeedLimit, &x.ConnLimit, &x.IPLimit, &x.Paused, &x.TrafficUp, &x.TrafficDown,
-		&x.CreatedAt, &x.UpdatedAt, &x.TLSMode, &tlsCfg}
+		&x.CreatedAt, &x.UpdatedAt, &x.TLSMode, &tlsCfg, &stCfg}
 	if err := r.Scan(append(dest, extra...)...); err != nil {
 		return nil, err
 	}
 	json.Unmarshal([]byte(targets), &x.Targets)
 	json.Unmarshal([]byte(tlsCfg), &x.TLS)
+	if stCfg != "" && stCfg != "{}" {
+		var st RuleStandalone
+		if json.Unmarshal([]byte(stCfg), &st) == nil && st.Endpoint != "" {
+			x.Standalone = &st
+		}
+	}
 	if x.Targets == nil {
 		x.Targets = []string{}
 	}
@@ -696,29 +767,30 @@ func getRule(q dbq, id int64) (*Rule, error) {
 
 // Plan 是商城套餐。
 type Plan struct {
-	ID          int64   `json:"id"`
-	Name        string  `json:"name"`
-	Description string  `json:"description"`
-	Price       int64   `json:"price"`   // 分
-	Traffic     int64   `json:"traffic"` // 字节
-	Days        int     `json:"days"`    // 0 = 不限期
-	MaxRules    int     `json:"max_rules"`
-	SpeedLimit  int     `json:"speed_limit"`
-	ConnLimit   int     `json:"conn_limit"`
-	IPLimit     int     `json:"ip_limit"`
-	Groups      []int64 `json:"groups"` // 额外授权的非公开设备组
-	Hidden      bool    `json:"hidden"`
-	Sort        int     `json:"sort"`
-	CreatedAt   int64   `json:"created_at"`
+	ID            int64   `json:"id"`
+	Name          string  `json:"name"`
+	Description   string  `json:"description"`
+	Price         int64   `json:"price"`   // 分
+	Traffic       int64   `json:"traffic"` // 字节
+	Days          int     `json:"days"`    // 0 = 不限期
+	MaxRules      int     `json:"max_rules"`
+	MaxSelfGroups int     `json:"max_self_groups"`
+	SpeedLimit    int     `json:"speed_limit"`
+	ConnLimit     int     `json:"conn_limit"`
+	IPLimit       int     `json:"ip_limit"`
+	Groups        []int64 `json:"groups"` // 额外授权的非公开设备组
+	Hidden        bool    `json:"hidden"`
+	Sort          int     `json:"sort"`
+	CreatedAt     int64   `json:"created_at"`
 }
 
-const planCols = `id,name,description,price,traffic,days,max_rules,speed_limit,conn_limit,ip_limit,groups,hidden,sort,created_at`
+const planCols = `id,name,description,price,traffic,days,max_rules,max_self_groups,speed_limit,conn_limit,ip_limit,groups,hidden,sort,created_at`
 
 func scanPlan(r scanner) (*Plan, error) {
 	p := &Plan{}
 	var groups string
-	if err := r.Scan(&p.ID, &p.Name, &p.Description, &p.Price, &p.Traffic, &p.Days, &p.MaxRules, &p.SpeedLimit,
-		&p.ConnLimit, &p.IPLimit, &groups, &p.Hidden, &p.Sort, &p.CreatedAt); err != nil {
+	if err := r.Scan(&p.ID, &p.Name, &p.Description, &p.Price, &p.Traffic, &p.Days, &p.MaxRules, &p.MaxSelfGroups,
+		&p.SpeedLimit, &p.ConnLimit, &p.IPLimit, &groups, &p.Hidden, &p.Sort, &p.CreatedAt); err != nil {
 		return nil, err
 	}
 	json.Unmarshal([]byte(groups), &p.Groups)

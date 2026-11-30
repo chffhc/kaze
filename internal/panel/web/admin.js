@@ -50,9 +50,9 @@ const AdminUsersPage = {
       form.value = u ? {
         id: u.id, username: u.username, password: '', role: u.role, balance: u.balance / 100, plan_id: u.plan_id,
         quota_gb: fmt.gb(u.traffic_quota), used_gb: fmt.gb(u.traffic_used), expire: fmt.toLocalInput(u.expire_at),
-        max_rules: u.max_rules, speed_limit: u.speed_limit, conn_limit: u.conn_limit, ip_limit: u.ip_limit, banned: u.banned, note: u.note || '',
+        max_rules: u.max_rules, max_self_groups: u.max_self_groups || 0, speed_limit: u.speed_limit, conn_limit: u.conn_limit, ip_limit: u.ip_limit, banned: u.banned, note: u.note || '',
       } : { id: 0, username: '', password: '', role: 'user', balance: 0, plan_id: 0, quota_gb: 0, used_gb: 0, expire: '',
-        max_rules: 0, speed_limit: 0, conn_limit: 0, ip_limit: 0, banned: false, note: '' };
+        max_rules: 0, max_self_groups: 0, speed_limit: 0, conn_limit: 0, ip_limit: 0, banned: false, note: '' };
       initial = { ...form.value };
     }
     // 选择套餐时把套餐的额度填进表单(仍可再手动调整)
@@ -60,7 +60,7 @@ const AdminUsersPage = {
       const p = plans.value.find(x => x.id === form.value.plan_id);
       if (!p) return;
       const f = form.value;
-      f.quota_gb = fmt.gb(p.traffic); f.max_rules = p.max_rules; f.speed_limit = p.speed_limit; f.conn_limit = p.conn_limit; f.ip_limit = p.ip_limit;
+      f.quota_gb = fmt.gb(p.traffic); f.max_rules = p.max_rules; f.max_self_groups = p.max_self_groups || 0; f.speed_limit = p.speed_limit; f.conn_limit = p.conn_limit; f.ip_limit = p.ip_limit;
       f.expire = p.days ? fmt.toLocalInput(Math.floor(Date.now() / 1000) + p.days * 86400) : '';
     }
     async function save() {
@@ -68,7 +68,7 @@ const AdminUsersPage = {
       const body = {
         username: f.username, role: f.role, balance: Math.round(Number(f.balance) * 100), plan_id: Number(f.plan_id),
         traffic_quota: Math.round(Number(f.quota_gb) * 1073741824), traffic_used: Math.round(Number(f.used_gb) * 1073741824),
-        expire_at: fmt.fromLocalInput(f.expire), max_rules: Number(f.max_rules) || 0, speed_limit: Number(f.speed_limit) || 0,
+        expire_at: fmt.fromLocalInput(f.expire), max_rules: Number(f.max_rules) || 0, max_self_groups: Number(f.max_self_groups) || 0, speed_limit: Number(f.speed_limit) || 0,
         conn_limit: Number(f.conn_limit) || 0, ip_limit: Number(f.ip_limit) || 0, banned: f.banned, note: f.note,
       };
       if (f.id) {
@@ -115,7 +115,7 @@ const AdminUsersPage = {
             <td class="r num">{{ fmt.bytes(u.traffic_used) }} / {{ fmt.bytes(u.traffic_quota) }}</td>
             <td class="num">{{ u.expire_at ? fmt.date(u.expire_at) : '不限期' }}</td>
             <td class="r num">{{ fmt.money(u.balance) }}</td>
-            <td class="r num">{{ u.rule_count }}<span class="dim" v-if="u.role !== 'admin'"> / {{ u.max_rules }}</span></td>
+            <td class="r num">{{ u.rule_count }}<span class="dim" v-if="u.role !== 'admin'"> / {{ u.max_rules }}<small v-if="u.max_self_groups || u.self_group_count"> · 单端 {{ u.self_group_count || 0 }}/{{ u.max_self_groups || 0 }}</small></span></td>
             <td><span class="tag" :class="state(u)[1]">{{ state(u)[0] }}</span></td>
             <td class="ops"><button class="link" @click="open(u)">编辑</button><button class="link danger" v-if="u.id !== store.user.id" @click="remove(u)">删除</button></td>
           </tr></tbody>
@@ -133,10 +133,13 @@ const AdminUsersPage = {
             <div class="hint">选择套餐会把下面的额度填成套餐的值</div></div>
           <div class="field"><label>到期时间</label><input type="datetime-local" v-model="form.expire"><div class="hint">留空表示不限期</div></div>
         </div>
-        <div class="grid3">
+        <div class="grid2">
           <div class="field"><label>流量配额 (GB)</label><input type="number" min="0" step="0.01" v-model="form.quota_gb"></div>
           <div class="field"><label>已用流量 (GB)</label><input type="number" min="0" step="0.01" v-model="form.used_gb"></div>
+        </div>
+        <div class="grid2">
           <div class="field"><label>规则数上限</label><input type="number" min="0" v-model="form.max_rules"></div>
+          <div class="field"><label>自备单端组上限</label><input type="number" min="0" v-model="form.max_self_groups"><div class="hint">0 = 不支持自备及独立单端</div></div>
         </div>
         <div class="grid3">
           <div class="field"><label>限速 (Mbps)</label><input type="number" min="0" v-model="form.speed_limit"></div>
@@ -161,9 +164,9 @@ const groupTypeText = { in: '入口组', out: '出口组', chain: '链式出口'
 
 function blankGroup(type) {
   const config = {
-    in: { display_host: '', port_range: '10000-60000', direct_mode: 0, allowed_out: [], blocked_protocols: [], blocked_hosts: [], allowed_hosts: [],
+    in: { display_host: '', port_range: '10000-60000', direct_mode: 0, self_out_policy: 0, allowed_out: [], blocked_protocols: [], blocked_hosts: [], allowed_hosts: [],
       disable_udp: false, max_fail: 3, fail_timeout: 30, allow_private: false,
-      tls_inbound_policy: 0, tls_reject_empty_sni: false, reverse_groups: [], reverse_sni: '', reverse_conns: 2 },
+      tls_inbound_policy: 0, tls_reject_empty_sni: false, reverse_groups: [], reverse_sni: '', reverse_conns: 2, allow_self_reverse: false },
     out: { transport: 'tls', mux: true, mux_conns: 4, tunnel_port: 0, connect_host: '', connect_port: 0, sni: '', ws_host: '', ws_path: '/',
       cdn: false, cdn_tls: true, udp_over_tcp: false, failover_group: 0, fingerprint: '', allow_private: false, max_fail: 3, fail_timeout: 30 },
     chain: { chain_hops: [], chain_mux: false },
@@ -177,8 +180,9 @@ const AdminGroupsPage = {
     const groups = ref(null), nodes = ref([]), form = ref(null), install = ref(null);
     const load = () => run(async () => { [groups.value, nodes.value] = await Promise.all([api('GET', '/api/admin/groups'), api('GET', '/api/admin/nodes')]); });
     poll(load, 8000);
-    const byType = t => (groups.value || []).filter(g => g.type === t);
+    const byType = t => (groups.value || []).filter(g => g.type === t && !g.owner_id);
     const ins = computed(() => byType('in')), outs = computed(() => byType('out')), chains = computed(() => byType('chain'));
+    const selfOuts = computed(() => (groups.value || []).filter(g => g.owner_id > 0));
     const gname = id => { const g = (groups.value || []).find(x => x.id === id); return g ? g.name : '#' + id; };
     const sections = computed(() => [
       { type: 'in', list: ins.value, empty: '入口是用户连接的机器,先建一个入口组再对接机器。' },
@@ -208,7 +212,7 @@ const AdminGroupsPage = {
         c.blocked_hosts = lines(f.blockedHostsText);
         c.allowed_hosts = lines(f.allowedHostsText);
         c.reverse_groups = f.revMode === 'none' ? [] : f.revMode === 'all' ? [0].concat(f.revPick) : f.revPick.slice();
-        for (const k of ['max_fail', 'fail_timeout', 'direct_mode', 'tls_inbound_policy', 'reverse_conns']) c[k] = Number(c[k]) || 0;
+        for (const k of ['max_fail', 'fail_timeout', 'direct_mode', 'self_out_policy', 'tls_inbound_policy', 'reverse_conns']) c[k] = Number(c[k]) || 0;
       } else if (f.type === 'out') {
         for (const k of ['max_fail', 'fail_timeout', 'mux_conns', 'tunnel_port', 'connect_port', 'failover_group']) c[k] = Number(c[k]) || 0;
       } else {
@@ -269,6 +273,7 @@ const AdminGroupsPage = {
       if (await run(() => api('DELETE', '/api/admin/nodes/' + n.id), '机器已移除')) load();
     }
     const directText = ['可选', '禁止直接转发', '只允许直接转发'];
+    const selfPolicyText = ['', '禁单端', '纯单端'];
     const tlsPolicyText = ['', '用户只能建 TLS 入站', '用户只能建 TLS 子规则'];
     const usesTLS = c => c.cdn ? c.cdn_tls : (c.transport === 'tls' || c.transport === 'wss');
     const forcedMux = c => c.cdn || c.transport === 'ws' || c.transport === 'wss';
@@ -279,8 +284,8 @@ const AdminGroupsPage = {
       return '-';
     };
     const gtype = id => { const g = (groups.value || []).find(x => x.id === id); return g ? g.type : ''; };
-    return { groups, nodes, ins, outs, chains, sections, gname, gtype, form, install, showInstall, open, toggleAdvanced, save, remove, resetToken, removeNode,
-      fmt, copyText, directText, tlsPolicyText, usesTLS, forcedMux, nodeAddr, fingerprints, groupTypeText };
+    return { groups, nodes, ins, outs, chains, selfOuts, sections, gname, gtype, form, install, showInstall, open, toggleAdvanced, save, remove, resetToken, removeNode,
+      fmt, copyText, directText, selfPolicyText, tlsPolicyText, usesTLS, forcedMux, nodeAddr, fingerprints, groupTypeText };
   },
   template: `
   <div>
@@ -303,13 +308,32 @@ const AdminGroupsPage = {
             <td class="r num">{{ g.rule_count }}</td>
             <td class="r num">{{ fmt.bytes(g.traffic) }}</td>
             <td v-if="sec.type === 'in'"><span class="num">{{ g.config.port_range }}</span><span class="sub">,{{ directText[g.config.direct_mode || 0] }}</span>
-              <div class="sub" v-if="g.config.tls_inbound_policy || (g.config.reverse_groups || []).length">
+              <div class="sub" v-if="g.config.self_out_policy || g.config.tls_inbound_policy || (g.config.reverse_groups || []).length || g.config.allow_self_reverse">
+                <span class="tag" v-if="g.config.self_out_policy">{{ selfPolicyText[g.config.self_out_policy] }}</span>
                 <span class="tag" v-if="g.config.tls_inbound_policy">{{ tlsPolicyText[g.config.tls_inbound_policy] }}</span>
-                <span class="tag" v-if="(g.config.reverse_groups || []).length">接受反向隧道</span></div></td>
+                <span class="tag" v-if="(g.config.reverse_groups || []).length || g.config.allow_self_reverse">接受反向隧道{{ g.config.allow_self_reverse ? '(含单端)' : '' }}</span></div></td>
             <td v-else-if="sec.type === 'out'">{{ g.config.cdn ? 'ws 经 CDN' : g.config.transport }}<span class="sub">{{ g.config.mux ? ',复用' : '' }}{{ g.config.fingerprint && usesTLS(g.config) ? ',' + g.config.fingerprint + ' 指纹' : '' }}{{ g.config.failover_group ? ',备用 ' + gname(g.config.failover_group) : '' }}</span></td>
             <td v-else><div class="route"><template v-for="(h, i) in g.config.chain_hops" :key="h"><span class="wire" v-if="i"></span><span class="hop">{{ gname(h) }}</span></template></div></td>
             <td><span class="tag" :class="g.public ? 'ok' : ''">{{ g.public ? '所有用户' : '仅授权套餐' }}</span></td>
             <td class="ops"><button class="link" v-if="sec.type !== 'chain'" @click="showInstall(g)">对接</button><button class="link" @click="open(g)">编辑</button><button class="link danger" @click="remove(g)">删除</button></td>
+          </tr></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="panel" v-if="selfOuts.length">
+      <div class="panel-head"><h2>用户自备单端</h2><span class="sub">用户自己对接的落地组,固定 0x 出口倍率</span></div>
+      <div class="scroll-x">
+        <table>
+          <thead><tr><th>名称</th><th>归属用户</th><th>机器</th><th class="r">规则</th><th class="r">累计流量</th><th>隧道</th><th></th></tr></thead>
+          <tbody><tr v-for="g in selfOuts" :key="g.id">
+            <td><b>{{ g.name }}</b> <span class="dim num">#{{ g.id }}</span></td>
+            <td>{{ g.owner_name || ('用户 #' + g.owner_id) }}</td>
+            <td><span class="dot" :class="g.online ? 'on' : 'off'"></span><span class="num">{{ g.online }} / {{ g.node_count }}</span> 在线</td>
+            <td class="r num">{{ g.rule_count }}</td>
+            <td class="r num">{{ fmt.bytes(g.traffic) }}</td>
+            <td>{{ g.config.cdn ? 'ws 经 CDN' : g.config.transport }}<span class="sub">{{ g.config.use_reverse ? ',NAT 反向' : '' }}</span></td>
+            <td class="ops"><button class="link" @click="open(g)">编辑</button><button class="link danger" @click="remove(g)">删除</button></td>
           </tr></tbody>
         </table>
       </div>
@@ -375,11 +399,12 @@ const AdminGroupsPage = {
           </div>
           <div class="grid2">
             <div class="field"><label>直接转发</label><select v-model.number="form.config.direct_mode"><option :value="0">可选(用户可直出,也可选出口)</option><option :value="1">禁止(必须经出口)</option><option :value="2">只允许直接转发(专线)</option></select></div>
-            <div class="field"><label>入站屏蔽协议</label>
-              <div style="display:flex;gap:16px;height:36px;align-items:center">
-                <label class="check" style="margin:0" v-for="p in ['http', 'tls', 'socks']" :key="p"><input type="checkbox" :value="p" v-model="form.config.blocked_protocols">{{ p.toUpperCase() }}</label>
-              </div></div>
+            <div class="field"><label>用户单端策略</label><select v-model.number="form.config.self_out_policy"><option :value="0">允许使用单端</option><option :value="1">禁止使用单端</option><option :value="2">仅允许使用单端(纯单端入口)</option></select></div>
           </div>
+          <div class="field"><label>入站屏蔽协议</label>
+            <div style="display:flex;gap:16px;height:32px;align-items:center">
+              <label class="check" style="margin:0" v-for="p in ['http', 'tls', 'socks']" :key="p"><input type="checkbox" :value="p" v-model="form.config.blocked_protocols">{{ p.toUpperCase() }}</label>
+            </div></div>
           <div class="field" v-if="outs.length"><label>限制可用出口(不勾选表示不限制)</label>
             <div style="display:flex;gap:16px;flex-wrap:wrap"><label class="check" style="margin:0" v-for="o in outs.concat(chains)" :key="o.id"><input type="checkbox" :value="o.id" v-model="form.config.allowed_out">{{ o.name }}</label></div></div>
           <details class="more" :open="form.config.tls_inbound_policy > 0 || form.config.tls_reject_empty_sni">
@@ -389,16 +414,17 @@ const AdminGroupsPage = {
               <div class="hint">共享 TLS 端口由管理员在"转发规则"页新建规则时,把入站方式选成"共享 TLS 端口"来创建。配了下面的域名白名单后,子规则的 SNI 必须在白名单内。</div></div>
             <label class="check"><input type="checkbox" v-model="form.config.tls_reject_empty_sni">拒绝不带 SNI 的 TLS 握手(挡掉按 IP 扫描的探测)</label>
           </details>
-          <details class="more" :open="form.revMode !== 'none'">
+          <details class="more" :open="form.revMode !== 'none' || form.config.allow_self_reverse">
             <summary>反向隧道(出口在内网时使用)</summary>
+            <label class="check"><input type="checkbox" v-model="form.config.allow_self_reverse">允许用户的自备单端通过反向隧道连入(NAT 单端)</label>
             <div class="grid2">
-              <div class="field"><label>哪些出口组主动连进来</label>
+              <div class="field"><label>哪些公共出口组主动连进来</label>
                 <select v-model="form.revMode"><option value="none">不使用</option><option value="some">指定的出口组</option><option value="all">全部出口组</option></select></div>
-              <div class="field" v-if="form.revMode !== 'none'"><label>每台出口到每台入口的连接数</label><input type="number" min="1" max="16" v-model="form.config.reverse_conns"></div>
+              <div class="field" v-if="form.revMode !== 'none' || form.config.allow_self_reverse"><label>每台出口到每台入口的连接数</label><input type="number" min="1" max="16" v-model="form.config.reverse_conns"></div>
             </div>
             <div class="field" v-if="form.revMode !== 'none' && outs.length"><label>{{ form.revMode === 'all' ? '以下出口组除外' : '走反向隧道的出口组' }}</label>
               <div style="display:flex;gap:16px;flex-wrap:wrap"><label class="check" style="margin:0" v-for="o in outs" :key="o.id"><input type="checkbox" :value="o.id" v-model="form.revPick">{{ o.name }}</label></div></div>
-            <div class="field" v-if="form.revMode !== 'none'"><label>出口拨入时使用的 TLS SNI</label><input type="text" v-model.trim="form.config.reverse_sni" placeholder="留空自动生成">
+            <div class="field" v-if="form.revMode !== 'none' || form.config.allow_self_reverse"><label>出口拨入时使用的 TLS SNI</label><input type="text" v-model.trim="form.config.reverse_sni" placeholder="留空自动生成">
               <div class="hint">只有用 <code>--rev-port 端口</code> 对接的入口机器会接受反向连接,其余机器仍按正向隧道连接出口。反向隧道固定使用 TLS 和多路复用,UDP 封装在隧道里。</div></div>
           </details>
           <details class="more">
@@ -471,15 +497,15 @@ const AdminPlansPage = {
   setup() {
     const plans = ref(null), groups = ref([]), form = ref(null);
     const load = () => run(async () => { plans.value = await api('GET', '/api/admin/plans'); });
-    onMounted(() => { load(); run(async () => { groups.value = (await api('GET', '/api/admin/groups')).filter(g => !g.public); }); });
+    onMounted(() => { load(); run(async () => { groups.value = (await api('GET', '/api/admin/groups')).filter(g => !g.public && !g.owner_id); }); });
     function open(p) {
       form.value = p ? Object.assign({}, p, { price_yuan: p.price / 100, traffic_gb: fmt.gb(p.traffic), groups: (p.groups || []).slice() })
-        : { id: 0, name: '', description: '', price_yuan: 10, traffic_gb: 100, days: 30, max_rules: 10, speed_limit: 0, conn_limit: 0, ip_limit: 0, groups: [], hidden: false, sort: 0 };
+        : { id: 0, name: '', description: '', price_yuan: 10, traffic_gb: 100, days: 30, max_rules: 10, max_self_groups: 0, speed_limit: 0, conn_limit: 0, ip_limit: 0, groups: [], hidden: false, sort: 0 };
     }
     async function save() {
       const f = form.value;
       const body = { name: f.name, description: f.description, price: Math.round(Number(f.price_yuan) * 100), traffic: Math.round(Number(f.traffic_gb) * 1073741824),
-        days: Number(f.days) || 0, max_rules: Number(f.max_rules) || 0, speed_limit: Number(f.speed_limit) || 0, conn_limit: Number(f.conn_limit) || 0,
+        days: Number(f.days) || 0, max_rules: Number(f.max_rules) || 0, max_self_groups: Number(f.max_self_groups) || 0, speed_limit: Number(f.speed_limit) || 0, conn_limit: Number(f.conn_limit) || 0,
         ip_limit: Number(f.ip_limit) || 0, groups: f.groups, hidden: f.hidden, sort: Number(f.sort) || 0 };
       if (await run(() => f.id ? api('PUT', '/api/admin/plans/' + f.id, body) : api('POST', '/api/admin/plans', body), f.id ? '套餐已保存' : '套餐已创建')) { form.value = null; load(); }
     }
@@ -496,11 +522,11 @@ const AdminPlansPage = {
       <div class="empty" v-if="plans && !plans.length"><b>还没有套餐</b>用户需要购买套餐(或由你手动设置额度)后才能创建规则。</div>
       <div class="scroll-x" v-else-if="plans">
         <table>
-          <thead><tr><th>套餐</th><th class="r">价格</th><th class="r">流量</th><th class="r">时长</th><th class="r">规则数</th><th class="r">限速</th><th>状态</th><th></th></tr></thead>
+          <thead><tr><th>套餐</th><th class="r">价格</th><th class="r">流量</th><th class="r">时长</th><th class="r">规则数</th><th class="r">单端组</th><th class="r">限速</th><th>状态</th><th></th></tr></thead>
           <tbody><tr v-for="p in plans" :key="p.id">
             <td><b>{{ p.name }}</b><div class="sub" v-if="p.description">{{ p.description }}</div></td>
             <td class="r num">{{ fmt.money(p.price) }}</td><td class="r num">{{ fmt.bytes(p.traffic) }}</td>
-            <td class="r num">{{ p.days ? p.days + ' 天' : '不限期' }}</td><td class="r num">{{ p.max_rules }}</td>
+            <td class="r num">{{ p.days ? p.days + ' 天' : '不限期' }}</td><td class="r num">{{ p.max_rules }}</td><td class="r num">{{ p.max_self_groups || 0 }}</td>
             <td class="r num">{{ fmt.limit(p.speed_limit, 'Mbps') }}</td>
             <td><span class="tag" :class="p.hidden ? '' : 'ok'">{{ p.hidden ? '已下架' : '在售' }}</span></td>
             <td class="ops"><button class="link" @click="open(p)">编辑</button><button class="link danger" @click="remove(p)">删除</button></td>
@@ -515,10 +541,13 @@ const AdminPlansPage = {
           <div class="field"><label>价格(元)</label><input type="number" min="0" step="0.01" v-model="form.price_yuan"></div>
         </div>
         <div class="field"><label>说明</label><input type="text" v-model="form.description"></div>
-        <div class="grid3">
+        <div class="grid2">
           <div class="field"><label>流量 (GB)</label><input type="number" min="0" step="0.01" v-model="form.traffic_gb"></div>
           <div class="field"><label>时长(天)</label><input type="number" min="0" v-model="form.days"><div class="hint">0 = 不限期</div></div>
+        </div>
+        <div class="grid2">
           <div class="field"><label>规则数上限</label><input type="number" min="0" v-model="form.max_rules"></div>
+          <div class="field"><label>自备单端组上限</label><input type="number" min="0" v-model="form.max_self_groups"><div class="hint">0 = 不允许用户单端</div></div>
         </div>
         <div class="grid3">
           <div class="field"><label>限速 (Mbps)</label><input type="number" min="0" v-model="form.speed_limit"></div>

@@ -16,6 +16,8 @@ import (
 
 const nativeSessionLifetime = time.Hour
 
+const standaloneUDPMagic uint32 = 0xFFFFFFFF
+
 const datagramChunk = 4096 // Leave headroom below the DTLS library's receive buffer.
 const fragmentHeader = 7   // message number, datagram length, fragment index
 
@@ -146,6 +148,40 @@ func (u *nativeUDP) Send(p []byte) error {
 }
 func (u *nativeUDP) Recv(b []byte) (int, error) { return u.Read(b) }
 
+type standaloneNativeUDP struct {
+	*datagrams
+	target string
+	wbuf   []byte
+}
+
+func dialStandaloneNativeUDP(ctx context.Context, addr *net.UDPAddr, keys *Keys, target string) (relay.Upstream, error) {
+	if target == "" || len(target) > maxTargetLen {
+		return nil, errors.New("独立单端目标地址无效")
+	}
+	c, err := dtls.Dial("udp", addr, datagramConfig(keys))
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	defer cancel()
+	if err := c.HandshakeContext(ctx); err != nil {
+		c.Close()
+		return nil, err
+	}
+	return &standaloneNativeUDP{datagrams: newDatagrams(c, nativeSessionLifetime), target: target}, nil
+}
+
+func (u *standaloneNativeUDP) Send(p []byte) error {
+	u.wbuf = binary.BigEndian.AppendUint32(u.wbuf[:0], standaloneUDPMagic)
+	u.wbuf = append(u.wbuf, byte(len(u.target)))
+	u.wbuf = append(u.wbuf, u.target...)
+	u.wbuf = append(u.wbuf, p...)
+	_, err := u.Write(u.wbuf)
+	return err
+}
+
+func (u *standaloneNativeUDP) Recv(b []byte) (int, error) { return u.Read(b) }
+
 type authenticatedPeer struct {
 	*datagrams
 	peer netip.AddrPort
@@ -175,6 +211,62 @@ type NativeListener struct {
 }
 
 func ListenNativeUDP(addr *net.UDPAddr, keys *Keys, open func(netip.AddrPort, uint32) (relay.Upstream, error)) (*NativeListener, error) {
+	return listenNativeUDP(addr, keys, func(c *dtls.Conn, peer netip.AddrPort) {
+		p := &authenticatedPeer{newDatagrams(c, nativeSessionLifetime), peer}
+		var bound uint32
+		r := relay.UDPRelay{Conn: p, MaxSessions: 1, Open: open, Decode: func(b []byte) ([]byte, uint32, bool) {
+			if len(b) < 4 {
+				return nil, 0, false
+			}
+			id := binary.BigEndian.Uint32(b)
+			if id == 0 || id == standaloneUDPMagic || (bound != 0 && id != bound) {
+				return nil, 0, false
+			}
+			bound = id
+			return b[4:], id, true
+		}}
+		r.Serve()
+		r.Close()
+		r.Wait()
+	})
+}
+
+// ListenStandaloneUDP 接受独立单端的原生 DTLS UDP 会话,从首个数据包解析并绑定目标地址。
+func ListenStandaloneUDP(addr *net.UDPAddr, keys *Keys, open func(netip.AddrPort, string) (relay.Upstream, error)) (*NativeListener, error) {
+	return listenNativeUDP(addr, keys, func(c *dtls.Conn, peer netip.AddrPort) {
+		p := &authenticatedPeer{newDatagrams(c, nativeSessionLifetime), peer}
+		var boundTarget string
+		r := relay.UDPRelay{
+			Conn: p, MaxSessions: 1,
+			Open: func(src netip.AddrPort, _ uint32) (relay.Upstream, error) {
+				if boundTarget == "" {
+					return nil, errors.New("missing target")
+				}
+				return open(src, boundTarget)
+			},
+			Decode: func(b []byte) ([]byte, uint32, bool) {
+				if len(b) < 5 || binary.BigEndian.Uint32(b[:4]) != standaloneUDPMagic {
+					return nil, 0, false
+				}
+				n := int(b[4])
+				if n == 0 || len(b) < 5+n {
+					return nil, 0, false
+				}
+				tgt := string(b[5 : 5+n])
+				if boundTarget != "" && tgt != boundTarget {
+					return nil, 0, false
+				}
+				boundTarget = tgt
+				return b[5+n:], 1, true
+			},
+		}
+		r.Serve()
+		r.Close()
+		r.Wait()
+	})
+}
+
+func listenNativeUDP(addr *net.UDPAddr, keys *Keys, handlePeer func(*dtls.Conn, netip.AddrPort)) (*NativeListener, error) {
 	ln, err := dtls.Listen("udp", addr, datagramConfig(keys))
 	if err != nil {
 		return nil, err
@@ -195,12 +287,12 @@ func ListenNativeUDP(addr *net.UDPAddr, keys *Keys, open func(netip.AddrPort, ui
 			l.pending++
 			l.peers[c] = true
 			l.mu.Unlock()
-			go l.serve(c.(*dtls.Conn), open)
+			go l.servePeer(c.(*dtls.Conn), handlePeer)
 		}
 	}()
 	return l, nil
 }
-func (l *NativeListener) serve(c *dtls.Conn, open func(netip.AddrPort, uint32) (relay.Upstream, error)) {
+func (l *NativeListener) servePeer(c *dtls.Conn, handlePeer func(*dtls.Conn, netip.AddrPort)) {
 	defer func() { c.Close(); l.mu.Lock(); delete(l.peers, c); l.mu.Unlock() }()
 	ctx, cancel := context.WithTimeout(context.Background(), handshakeTimeout)
 	err := c.HandshakeContext(ctx)
@@ -213,22 +305,7 @@ func (l *NativeListener) serve(c *dtls.Conn, open func(netip.AddrPort, uint32) (
 	}
 	peer := c.RemoteAddr().(*net.UDPAddr).AddrPort()
 	peer = netip.AddrPortFrom(peer.Addr().Unmap(), peer.Port())
-	p := &authenticatedPeer{newDatagrams(c, nativeSessionLifetime), peer}
-	var bound uint32
-	r := relay.UDPRelay{Conn: p, MaxSessions: 1, Open: open, Decode: func(b []byte) ([]byte, uint32, bool) {
-		if len(b) < 4 {
-			return nil, 0, false
-		}
-		id := binary.BigEndian.Uint32(b)
-		if id == 0 || bound != 0 && id != bound {
-			return nil, 0, false
-		}
-		bound = id
-		return b[4:], id, true
-	}}
-	r.Serve()
-	r.Close()
-	r.Wait()
+	handlePeer(c, peer)
 }
 func (l *NativeListener) Close() error {
 	l.mu.Lock()

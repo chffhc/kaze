@@ -442,7 +442,7 @@ func (in *inbound) startRule(spec proto.Rule, ulim *relay.Limits, cfg *proto.Inb
 			return nil, err
 		}
 	}
-	if mode != proto.TLSModeParent && spec.OutGroup == 0 {
+	if mode != proto.TLSModeParent && (spec.OutGroup == 0 || (cfg.Tunnels[spec.OutGroup] != nil && cfg.Tunnels[spec.OutGroup].Standalone)) {
 		if len(spec.Targets) == 0 {
 			return nil, errors.New("没有转发目标")
 		}
@@ -760,12 +760,42 @@ func (r *ruleRunner) serve(c net.Conn, src netip.AddrPort, admitted bool, alpn, 
 			prefix = append(pp, prefix...)
 		}
 	} else if cli := r.in.tunnels.get(r.spec.OutGroup); cli != nil {
-		h := tunnel.StreamHeader{Cmd: tunnel.CmdTCP, RuleID: uint32(r.spec.ID), Src: src}
-		if r.spec.OriginTLS != nil {
-			// 只有最后一跳要做回源 TLS 时才需要 ALPN。其余情况保持 1.0 的流头格式,还没升级的出口也能照常处理。
-			h.ALPN = alpn
+		if cli.Spec.Standalone {
+			cands := r.bal.Candidates(relay.HashAddr(src.Addr()))
+			if len(cands) == 0 {
+				err = errors.New("没有转发目标")
+			} else {
+				be := cands[0]
+				var raw net.Conn
+				var tunDone func()
+				raw, tunDone, err = cli.Open(ctx, tunnel.StreamHeader{Cmd: tunnel.CmdTCP, RuleID: uint32(r.spec.ID), Src: src, Target: be.Addr})
+				if err == nil {
+					var pp []byte
+					target, pp, err = wrapTargetConn(ctx, raw, be.Addr, targetOpts{
+						proxyProtocol: r.spec.ProxyProtocol, src: src, dst: addrPortOf(c.LocalAddr()),
+						origin: r.spec.OriginTLS, alpn: alpn,
+					})
+					if err != nil {
+						raw.Close()
+						tunDone()
+						if r.spec.OriginTLS != nil && alpn == "" {
+							r.bal.Report(be, false)
+						}
+					} else {
+						be.Active.Add(1)
+						done = func() { be.Active.Add(-1); tunDone() }
+						prefix = append(pp, prefix...)
+					}
+				}
+			}
+		} else {
+			h := tunnel.StreamHeader{Cmd: tunnel.CmdTCP, RuleID: uint32(r.spec.ID), Src: src}
+			if r.spec.OriginTLS != nil {
+				// 只有最后一跳要做回源 TLS 时才需要 ALPN。其余情况保持 1.0 的流头格式,还没升级的出口也能照常处理。
+				h.ALPN = alpn
+			}
+			target, done, err = cli.Open(ctx, h)
 		}
-		target, done, err = cli.Open(ctx, h)
 	} else {
 		err = errors.New("出口组不可用")
 	}
@@ -807,6 +837,13 @@ func (r *ruleRunner) openUDP(client netip.AddrPort, _ uint32) (relay.Upstream, e
 	cli := r.in.tunnels.get(r.spec.OutGroup)
 	if cli == nil {
 		return nil, errors.New("出口组不可用")
+	}
+	if cli.Spec.Standalone {
+		cands := r.bal.Candidates(relay.HashAddr(client.Addr()))
+		if len(cands) == 0 {
+			return nil, errors.New("没有转发目标")
+		}
+		return cli.OpenStandaloneUDP(ctx, uint32(r.spec.ID), client, cands[0].Addr, r.spec.UDPStream)
 	}
 	return cli.OpenUDP(ctx, uint32(r.spec.ID), client, r.spec.UDPStream)
 }
