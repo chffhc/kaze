@@ -78,6 +78,9 @@ func (s *Server) purchase(userID, planID int64, typ string) error {
 	if err != nil {
 		return errors.New("套餐不存在")
 	}
+	if typ == "renew" && (!u.AutoRenew || u.Banned || u.PlanID != p.ID || u.ExpireAt <= 0 || u.ExpireAt > now()) {
+		return errors.New("用户已不符合自动续费条件")
+	}
 	if p.Hidden && (typ != "plan" || !u.IsAdmin()) {
 		return errors.New("套餐已下架")
 	}

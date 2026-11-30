@@ -709,7 +709,7 @@ func (s *Server) handleRuleList(w http.ResponseWriter, r *http.Request, u *User)
 		return
 	}
 	defer rows.Close()
-	online, errs := s.hub.onlineCount(), s.hub.ruleErrors()
+	online, errs := s.hub.onlineCount(), s.hub.ruleErrors(u.IsAdmin())
 	out := []*Rule{}
 	for rows.Next() {
 		var active, withinQuota bool
