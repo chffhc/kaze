@@ -142,8 +142,11 @@ if [ "$UNINSTALL" = "1" ]; then
   mv -fT -- "$MARK_TMP" "$MARK"
   rm -f -- "$UNIT" "${FILES[@]}"
   if [[ -z $(find "$DIR" -mindepth 1 -maxdepth 1 ! -name '.kaze-install-v1' -printf x -quit) ]]; then
-    rm -f -- "$MARK"
-    rmdir -- "$DIR"
+    # Detach the owned directory before removing its last ownership record.
+    removed=$(mktemp -d -- /opt/.kaze-uninstall.XXXXXXXX)
+    mv -fT -- "$DIR" "$removed"
+    rm -f -- "$removed/.kaze-install-v1"
+    rmdir -- "$removed"
   fi
   systemctl daemon-reload
   [[ ! -d $DIR ]] || printf '已保留未列入清单的文件: %s\n' "$DIR"
@@ -171,20 +174,29 @@ esac
 
 umask 077
 download=''
+stage=''
 cleanup_download() {
   [[ -z $download ]] || rm -f -- "$download"
-  # 新安装下载失败时，仅回收本次新建且仍为空的目录，允许直接重试。
-  if (( ! managed )); then rmdir --ignore-fail-on-non-empty -- "$DIR"; fi
+  if [[ -n $stage ]]; then
+    rm -f -- "$stage/.kaze-install-v1" "$stage/kaze-node"
+    rmdir -- "$stage"
+  fi
 }
-if (( ! managed )); then mkdir -m 700 -- "$DIR"; fi
 trap cleanup_download EXIT
-download=$(mktemp -- "$DIR/.download.XXXXXXXX")
+if (( ! managed )); then stage=$(mktemp -d -- /opt/.kaze-install.XXXXXXXX); fi
+download=$(mktemp -- "${stage:-$DIR}/.download.XXXXXXXX")
 echo "下载节点端 ($ARCH) ..."
 curl -fL --retry 3 "$PANEL/dl/kaze-node-linux-$ARCH" -o "$download"
 chmod 700 "$download"
 "$download" -v >/dev/null || { echo "下载的文件无法运行"; exit 1; }
-if (( ! managed )); then printf '%s\n' "$inactive_record" > "$MARK"; fi
-mv -fT -- "$download" "$DIR/kaze-node"
+if [[ -n $stage ]]; then
+  printf '%s\n' "$inactive_record" > "$stage/.kaze-install-v1"
+  mv -fT -- "$download" "$stage/kaze-node"
+  mv -T -- "$stage" "$DIR"
+  stage=''
+else
+  mv -fT -- "$download" "$DIR/kaze-node"
+fi
 trap - EXIT
 
 # Accept either exact unit digest during the atomic unit replacement.

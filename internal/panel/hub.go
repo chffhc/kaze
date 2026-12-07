@@ -3,7 +3,9 @@ package panel
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -346,7 +348,7 @@ func (h *Hub) endpoints(g *Group) []string {
 		}
 		return []string{net.JoinHostPort(cfg.ConnectHost, fmt.Sprint(port))}
 	}
-	nodes, err := listNodes(h.s.reader(), `WHERE group_id=? AND last_seen>?`, g.ID, now()-nodeRetention)
+	nodes, err := listNodes(h.s.reader(), `WHERE group_id=? AND ip<>'' AND last_seen>?`, g.ID, now()-nodeRetention)
 	if err != nil {
 		return nil
 	}
@@ -709,6 +711,45 @@ func (h *Hub) buildOutbound(g *Group, all []*Group, policy *rulePolicy) (*proto.
 
 var nodeUpgrader = websocket.Upgrader{ReadBufferSize: 16 << 10, WriteBufferSize: 16 << 10}
 
+// Serialize final authentication and publication with group deletion and token rotation.
+// The initial check before the WebSocket upgrade alone cannot authorize a later hello.
+func (h *Hub) registerNode(g *Group, token string, hello proto.Hello, ip string, t int64, ws *websocket.Conn) (*nodeConn, bool, error) {
+	h.s.ruleMu.Lock()
+	defer h.s.ruleMu.Unlock()
+	var valid bool
+	if err := h.s.reader().QueryRow(`SELECT EXISTS(SELECT 1 FROM device_groups WHERE id=? AND token=?)`, g.ID, token).Scan(&valid); err != nil {
+		return nil, false, err
+	}
+	if !valid {
+		return nil, false, errors.New("设备组对接凭据已失效")
+	}
+	// 入口节点的地址或反向端口变了,出口那边的反向连接目标也要跟着变
+	var oldIP, oldHost string
+	oldRev := -1
+	h.s.reader().QueryRow(`SELECT ip, connect_host, rev_port FROM nodes WHERE group_id=? AND uid=?`, g.ID, hello.UID).Scan(&oldIP, &oldHost, &oldRev)
+	revChanged := (hello.RevPort > 0 || oldRev > 0) && (oldRev != hello.RevPort || oldIP != ip || oldHost != hello.ConnectHost)
+	var nodeID int64
+	if err := h.s.db.QueryRow(`INSERT INTO nodes(group_id,uid,hostname,ip,version,os,arch,connect_host,tunnel_port,first_seen,last_seen,rev_port)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(group_id,uid) DO UPDATE SET hostname=excluded.hostname, ip=excluded.ip, version=excluded.version,
+		os=excluded.os, arch=excluded.arch, connect_host=excluded.connect_host, last_seen=excluded.last_seen, rev_port=excluded.rev_port RETURNING id`,
+		g.ID, hello.UID, hello.Hostname, ip, hello.Version, hello.OS, hello.Arch, hello.ConnectHost, 0, t, t, hello.RevPort).Scan(&nodeID); err != nil {
+		return nil, false, err
+	}
+	c := &nodeConn{
+		key: fmt.Sprintf("%d/%s", g.ID, hello.UID), groupID: g.ID, role: g.Type, hello: hello, ip: ip, nodeID: nodeID,
+		ws: ws, send: make(chan []byte, 64), since: t,
+	}
+
+	h.mu.Lock()
+	if old := h.conns[c.key]; old != nil {
+		old.ws.Close() // 同一实例重复连接:保留新的
+	}
+	h.conns[c.key] = c
+	h.mu.Unlock()
+	return c, revChanged, nil
+}
+
 func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if token == "" {
@@ -716,6 +757,10 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	g, err := scanGroup(h.s.reader().QueryRow(`SELECT `+groupCols+` FROM device_groups WHERE token=?`, token))
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		http.Error(w, "authentication temporarily unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	if err != nil || (g.Type != proto.RoleIn && g.Type != proto.RoleOut) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
@@ -747,31 +792,11 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 	if hello.RevPort < 0 || hello.RevPort > 65535 || g.Type != proto.RoleIn {
 		hello.RevPort = 0
 	}
-	// 入口节点的地址或反向端口变了,出口那边的反向连接目标也要跟着变
-	var oldIP, oldHost string
-	oldRev := -1
-	h.s.reader().QueryRow(`SELECT ip, connect_host, rev_port FROM nodes WHERE group_id=? AND uid=?`, g.ID, hello.UID).Scan(&oldIP, &oldHost, &oldRev)
-	revChanged := (hello.RevPort > 0 || oldRev > 0) && (oldRev != hello.RevPort || oldIP != ip || oldHost != hello.ConnectHost)
-	if _, err := h.s.db.Exec(`INSERT INTO nodes(group_id,uid,hostname,ip,version,os,arch,connect_host,tunnel_port,first_seen,last_seen,rev_port)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
-		ON CONFLICT(group_id,uid) DO UPDATE SET hostname=excluded.hostname, ip=excluded.ip, version=excluded.version,
-		os=excluded.os, arch=excluded.arch, connect_host=excluded.connect_host, last_seen=excluded.last_seen, rev_port=excluded.rev_port`,
-		g.ID, hello.UID, hello.Hostname, ip, hello.Version, hello.OS, hello.Arch, hello.ConnectHost, 0, t, t, hello.RevPort); err != nil {
-		log.Printf("[hub] 记录节点失败: %v", err)
+	c, revChanged, err := h.registerNode(g, token, hello, ip, t, ws)
+	if err != nil {
+		log.Printf("[hub] 登记节点失败: %v", err)
 		return
 	}
-	c := &nodeConn{
-		key: fmt.Sprintf("%d/%s", g.ID, hello.UID), groupID: g.ID, role: g.Type, hello: hello, ip: ip,
-		ws: ws, send: make(chan []byte, 64), since: t,
-	}
-	h.s.reader().QueryRow(`SELECT id FROM nodes WHERE group_id=? AND uid=?`, g.ID, hello.UID).Scan(&c.nodeID)
-
-	h.mu.Lock()
-	if old := h.conns[c.key]; old != nil {
-		old.ws.Close() // 同一实例重复连接:保留新的
-	}
-	h.conns[c.key] = c
-	h.mu.Unlock()
 	log.Printf("[hub] 节点上线: %s (%s) 组 #%d %s", hello.Hostname, ip, g.ID, g.Name)
 
 	defer func() {
@@ -928,18 +953,24 @@ func (h *Hub) onlineCount() map[int64]int {
 }
 
 // ruleErrors 汇总各节点上规则没能生效的原因:节点上报的启动失败,以及因节点端版本过旧而没有下发的规则。
-func (h *Hub) ruleErrors() map[int64]string {
+func (h *Hub) ruleErrors(showDetails bool) map[int64]string {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	out := map[int64]string{}
 	for _, c := range h.conns {
 		c.mu.Lock()
 		for id, e := range c.skipped {
-			out[id] = c.hello.Hostname + ": " + e
+			out[id] = e // panel-generated compatibility message
+			if showDetails {
+				out[id] = c.hello.Hostname + ": " + e
+			}
 		}
 		for id, e := range c.ruleErrors {
 			if id != 0 {
-				out[id] = c.hello.Hostname + ": " + e
+				out[id] = "节点未能应用该规则"
+				if showDetails {
+					out[id] = c.hello.Hostname + ": " + e
+				}
 			}
 		}
 		c.mu.Unlock()

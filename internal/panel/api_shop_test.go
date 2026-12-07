@@ -165,3 +165,20 @@ func TestRedeemAtomic(t *testing.T) {
 		}
 	}
 }
+
+func TestRenewRechecksCurrentEligibility(t *testing.T) {
+	s := shopFixture(t)
+	shopExec(t, s, `INSERT INTO plans(id,name,price,days,created_at) VALUES(3,'fixture',5,30,0)`)
+	shopExec(t, s, `UPDATE users SET plan_id=3, expire_at=1, auto_renew=1 WHERE id=1`)
+	if err := s.purchase(1, 3, "renew"); err != nil {
+		t.Fatal(err)
+	}
+	for _, state := range []string{"expire_at=expire_at", "expire_at=1,auto_renew=0", "auto_renew=1,banned=1", "banned=0,plan_id=4"} {
+		shopExec(t, s, "UPDATE users SET "+state+" WHERE id=1")
+		if err := s.purchase(1, 3, "renew"); err == nil {
+			t.Fatal("stale renewal accepted", state)
+		}
+	}
+	shopAssertInt(t, s, "SELECT balance FROM users WHERE id=1", 12)
+	shopAssertInt(t, s, "SELECT count(*) FROM orders", 1)
+}

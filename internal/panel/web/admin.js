@@ -223,6 +223,7 @@ const AdminGroupsPage = {
       if (g) {
         Object.assign(f, { id: g.id, name: g.name, ratio: g.ratio, public: g.public, sort: g.sort, note: g.note });
         f.config = Object.assign(f.config, JSON.parse(JSON.stringify(g.config)));
+        f.originalConfig = { ...g.config };
       }
       fillDerived(f);
       form.value = f;
@@ -239,6 +240,15 @@ const AdminGroupsPage = {
       let config;
       if (f.advanced) { try { config = JSON.parse(f.json); } catch (e) { toast('JSON 格式有误: ' + e.message, true); return; } }
       else { syncConfig(); config = f.config; }
+      if (f.id) {
+        config = { ...config };
+        if (config.tunnel_key === f.originalConfig.tunnel_key) delete config.tunnel_key;
+        for (const [cert, key] of [['cert_pem', 'key_pem'], ['rev_cert_pem', 'rev_key_pem']]) {
+          if (config[cert] === f.originalConfig[cert] && config[key] === f.originalConfig[key]) {
+            delete config[cert]; delete config[key];
+          }
+        }
+      }
       const body = { name: f.name, type: f.type, ratio: Number(f.ratio), public: f.public, sort: Number(f.sort) || 0, note: f.note, config };
       const label = groupTypeText[f.type];
       const res = await run(() => f.id ? api('PUT', '/api/admin/groups/' + f.id, body) : api('POST', '/api/admin/groups', body),
@@ -260,7 +270,7 @@ const AdminGroupsPage = {
       toast(groupTypeText[g.type] + '已删除'); load();
     }
     async function resetToken() {
-      if (!confirm('重置后,已对接的机器会全部断开,需要用新命令重新对接。继续?')) return;
+      if (!confirm('重置后将撤回本组节点地址，并断开本组节点。出口组还会更换隧道密钥。需要用新命令重新对接，继续？')) return;
       const r = await run(() => api('POST', '/api/admin/groups/' + install.value.id + '/reset_token'), '令牌已重置');
       if (r) { install.value = Object.assign({}, install.value, r); load(); }
     }

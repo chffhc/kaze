@@ -304,23 +304,28 @@ func (s *Server) handleAdminUserDelete(w http.ResponseWriter, r *http.Request, u
 	}
 	s.ruleMu.Lock()
 	defer s.ruleMu.Unlock()
-	// 管理员名下的共享 TLS 端口还挂着别人的子规则时,不能连带删掉
-	var orphans int
-	s.reader().QueryRow(`SELECT COUNT(*) FROM rules c JOIN rules p ON p.in_group=c.in_group AND p.listen_port=c.listen_port AND p.tls_mode='parent'
-		WHERE c.tls_mode='child' AND p.user_id=? AND c.user_id<>?`, id, id).Scan(&orphans)
-	if orphans > 0 {
-		s.fail(w, 400, fmt.Sprintf("该用户创建的共享 TLS 端口下还有其他用户的 %d 条子规则,请先处理这些规则", orphans))
-		return
-	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		s.dbErr(w, err)
 		return
 	}
 	defer tx.Rollback()
-	tx.Exec(`DELETE FROM rules WHERE user_id=?`, id)
-	tx.Exec(`DELETE FROM traffic_hourly WHERE user_id=?`, id)
-	tx.Exec(`DELETE FROM users WHERE id=?`, id)
+	var orphans int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM rules c JOIN rules p ON p.in_group=c.in_group AND p.listen_port=c.listen_port AND p.tls_mode='parent'
+		WHERE c.tls_mode='child' AND p.user_id=? AND c.user_id<>?`, id, id).Scan(&orphans); err != nil {
+		s.dbErr(w, err)
+		return
+	}
+	if orphans > 0 {
+		s.fail(w, 400, fmt.Sprintf("该用户创建的共享 TLS 端口下还有其他用户的 %d 条子规则,请先处理这些规则", orphans))
+		return
+	}
+	for _, stmt := range []string{`DELETE FROM rules WHERE user_id=?`, `DELETE FROM traffic_hourly WHERE user_id=?`, `DELETE FROM users WHERE id=?`} {
+		if _, err := tx.Exec(stmt, id); err != nil {
+			s.dbErr(w, err)
+			return
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		s.dbErr(w, err)
 		return
@@ -796,7 +801,15 @@ func (s *Server) handleAdminGroupDelete(w http.ResponseWriter, r *http.Request, 
 }
 
 func (s *Server) handleAdminGroupResetToken(w http.ResponseWriter, r *http.Request, u *User) {
-	g, err := getGroup(s.reader(), pathID(r))
+	s.ruleMu.Lock()
+	defer s.ruleMu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		s.dbErr(w, err)
+		return
+	}
+	defer tx.Rollback()
+	g, err := getGroup(tx, pathID(r))
 	if err != nil {
 		s.dbErr(w, err)
 		return
@@ -806,11 +819,24 @@ func (s *Server) handleAdminGroupResetToken(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	g.Token = randHex(20)
-	if _, err := s.db.Exec(`UPDATE device_groups SET token=? WHERE id=?`, g.Token, g.ID); err != nil {
+	if err := tx.QueryRow(`UPDATE device_groups SET token=?, config=CASE WHEN type='out'
+		THEN json_set(config,'$.tunnel_key',?) ELSE config END WHERE id=? RETURNING token`, g.Token, tunnel.NewKey(), g.ID).Scan(&g.Token); err != nil {
 		s.dbErr(w, err)
 		return
 	}
+	// Retain inventory and billing cursors. Only a freshly authenticated hello can re-advertise an address.
+	if _, err := tx.Exec(`UPDATE nodes SET ip='',connect_host='',tunnel_port=0,rev_port=0 WHERE group_id=?`, g.ID); err != nil {
+		s.dbErr(w, err)
+		return
+	}
+	// Close old channels before the replacement data-plane key becomes visible to configuration builders.
 	s.hub.kickGroup(g.ID)
+	if err := tx.Commit(); err != nil {
+		s.dbErr(w, err)
+		return
+	}
+	s.hub.Dirty()
+	w.Header().Set("Cache-Control", "no-store")
 	s.ok(w, H{"token": g.Token, "install_cmd": s.installCmd(r, g)})
 }
 

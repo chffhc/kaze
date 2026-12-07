@@ -27,6 +27,7 @@ cat > /tmp/bin/curl <<'MOCK'
 #!/bin/bash
 [[ $1 != '' && ${@: -2:1} == -o ]] || exit 2
 [[ ! -f /tmp/download-fails ]] || exit 1
+if [[ -f /tmp/check-staging && -e /opt/staged ]]; then exit 2; fi
 printf '#!/bin/sh\nexit 0\n' > "${!#}"
 MOCK
 printf '#!/bin/sh\nexit 0\n' >/tmp/bin/sleep
@@ -78,6 +79,12 @@ touch /tmp/download-fails; reject install_node partial
 test ! -e /opt/partial; rm /tmp/download-fails
 install_node partial; uninstall_node partial
 echo 'PASS fresh install can retry a failed download'
+touch /tmp/check-staging
+install_node staged
+test -s /opt/staged/.kaze-install-v1
+uninstall_node staged
+rm /tmp/check-staging
+echo 'PASS fresh instance is first published with its ownership record'
 printf 'preserve' > /tmp/sysctl-target
 ln -s /tmp/sysctl-target /etc/sysctl.d/99-kaze.conf
 OPTIMIZE=1 reject install_node optimized
