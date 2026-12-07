@@ -13,6 +13,7 @@ import (
 
 	"kaze/internal/proto"
 	"kaze/internal/relay"
+	"kaze/internal/tunnel"
 )
 
 func normalizeSingleGroup(in *groupInput, old *Group, allowPrivateIP bool) error {
@@ -239,12 +240,23 @@ func (s *Server) handleSingleGroupUpdate(w http.ResponseWriter, r *http.Request,
 func (s *Server) handleSingleGroupDelete(w http.ResponseWriter, r *http.Request, u *User) {
 	s.ruleMu.Lock()
 	defer s.ruleMu.Unlock()
-	old := s.singleGroupDetails(w, r, u)
-	if old == nil {
+	tx, err := s.db.Begin()
+	if err != nil {
+		s.dbErr(w, err)
+		return
+	}
+	defer tx.Rollback()
+	old, err := getGroup(tx, pathID(r))
+	if err != nil {
+		s.dbErr(w, err)
+		return
+	}
+	if old.OwnerID != u.ID {
+		s.fail(w, http.StatusForbidden, "无权操作该自备单端组")
 		return
 	}
 	var n int
-	if err := s.reader().QueryRow(`SELECT COUNT(*) FROM rules WHERE out_group=?`, old.ID).Scan(&n); err != nil {
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM rules WHERE out_group=?`, old.ID).Scan(&n); err != nil {
 		s.dbErr(w, err)
 		return
 	}
@@ -252,12 +264,6 @@ func (s *Server) handleSingleGroupDelete(w http.ResponseWriter, r *http.Request,
 		s.fail(w, http.StatusConflict, fmt.Sprintf("该自备单端组下还有 %d 条规则,确认后将一并删除", n))
 		return
 	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		s.dbErr(w, err)
-		return
-	}
-	defer tx.Rollback()
 	if _, err := tx.Exec(`DELETE FROM rules WHERE out_group=?`, old.ID); err != nil {
 		s.dbErr(w, err)
 		return
@@ -270,30 +276,56 @@ func (s *Server) handleSingleGroupDelete(w http.ResponseWriter, r *http.Request,
 		s.dbErr(w, err)
 		return
 	}
+	s.hub.kickGroup(old.ID)
 	if err := tx.Commit(); err != nil {
 		s.dbErr(w, err)
 		return
 	}
-	s.hub.kickGroup(old.ID)
 	s.hub.Dirty()
 	s.ok(w, H{"ok": true})
 }
 
 func (s *Server) handleSingleGroupResetToken(w http.ResponseWriter, r *http.Request, u *User) {
-	g := s.singleGroupDetails(w, r, u)
-	if g == nil {
+	s.ruleMu.Lock()
+	defer s.ruleMu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		s.dbErr(w, err)
+		return
+	}
+	defer tx.Rollback()
+	g, err := getGroup(tx, pathID(r))
+	if err != nil {
+		s.dbErr(w, err)
+		return
+	}
+	if g.OwnerID != u.ID {
+		s.fail(w, http.StatusForbidden, "无权操作该自备单端组")
 		return
 	}
 	g.Token = randHex(20)
-	if _, err := s.db.Exec(`UPDATE device_groups SET token=? WHERE id=? AND owner_id=?`, g.Token, g.ID, u.ID); err != nil {
+	if err := tx.QueryRow(`UPDATE device_groups SET token=?, config=json_set(config,'$.tunnel_key',?) WHERE id=? AND owner_id=? RETURNING token`,
+		g.Token, tunnel.NewKey(), g.ID, u.ID).Scan(&g.Token); err != nil {
+		s.dbErr(w, err)
+		return
+	}
+	if _, err := tx.Exec(`UPDATE nodes SET ip='',connect_host='',tunnel_port=0,rev_port=0 WHERE group_id=?`, g.ID); err != nil {
 		s.dbErr(w, err)
 		return
 	}
 	s.hub.kickGroup(g.ID)
+	if err := tx.Commit(); err != nil {
+		s.dbErr(w, err)
+		return
+	}
+	s.hub.Dirty()
+	w.Header().Set("Cache-Control", "no-store")
 	s.ok(w, H{"token": g.Token, "install_cmd": s.installCmd(r, g)})
 }
 
 func (s *Server) handleSingleNodeDelete(w http.ResponseWriter, r *http.Request, u *User) {
+	s.ruleMu.Lock()
+	defer s.ruleMu.Unlock()
 	g := s.singleGroupDetails(w, r, u)
 	if g == nil {
 		return

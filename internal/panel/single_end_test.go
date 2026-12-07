@@ -272,3 +272,140 @@ func TestSingleEndLifecycleAndIsolation(t *testing.T) {
 	}
 	_ = uidB
 }
+
+func TestSingleEndResetTokenAndUserDeleteRollback(t *testing.T) {
+	setupCarol := func(t *testing.T) (*Server, http.Handler, string, int64, string, int64) {
+		t.Helper()
+		s := newTestPanel(t)
+		h := s.routes()
+		admin, err := getUser(s.db, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		adminTok := s.issueToken(admin)
+
+		if w := doJSON(t, h, "POST", "/api/admin/plans", adminTok, map[string]any{
+			"name": "ProSingle", "price": 0, "traffic": 1 << 30, "days": 30, "max_rules": 5, "max_self_groups": 1,
+		}); w.Code != 200 {
+			t.Fatalf("create plan: %d %s", w.Code, w.Body.String())
+		}
+		if _, err := s.db.Exec(`INSERT INTO device_groups(id,name,type,token,ratio,public,config,created_at) VALUES(10,'in-pub','in','tok-in',1,1,'{"port_range":"10000-60000"}',0)`); err != nil {
+			t.Fatal(err)
+		}
+		reg := doJSON(t, h, "POST", "/api/auth/register", "", map[string]string{"username": "carol", "password": "password123"})
+		if reg.Code != 200 {
+			t.Fatalf("register carol: %d %s", reg.Code, reg.Body.String())
+		}
+		var regResp struct {
+			Token string `json:"token"`
+			User  User   `json:"user"`
+		}
+		json.Unmarshal(reg.Body.Bytes(), &regResp)
+		uid, tok := regResp.User.ID, regResp.Token
+		if w := doJSON(t, h, "POST", "/api/plans/1/buy", tok, nil); w.Code != 200 {
+			t.Fatalf("buy plan: %d %s", w.Code, w.Body.String())
+		}
+		w := doJSON(t, h, "POST", "/api/single-groups", tok, map[string]any{
+			"name":   "carol-out",
+			"config": map[string]any{"transport": "tls", "connect_port": 23456},
+		})
+		if w.Code != 200 {
+			t.Fatalf("create single-group: %d %s", w.Code, w.Body.String())
+		}
+		var sg adminGroupView
+		json.Unmarshal(w.Body.Bytes(), &sg)
+		if _, err := s.db.Exec(`INSERT INTO nodes(group_id,uid,hostname,ip,tunnel_port,first_seen,last_seen) VALUES(?,?,?,?,?,?,?)`,
+			sg.ID, "n1", "h1", "203.0.113.10", 23456, 1, now()); err != nil {
+			t.Fatal(err)
+		}
+		return s, h, adminTok, uid, tok, sg.ID
+	}
+
+	t.Run("ResetToken", func(t *testing.T) {
+		s, h, _, _, tok, gid := setupCarol(t)
+		oldG, err := getGroup(s.db, gid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(s.hub.endpoints(oldG)) != 1 {
+			t.Fatal("missing initial single-end endpoint")
+		}
+
+		// Resetting single-end group token rotates token + tunnel_key, clears node endpoint, and blocks stale hello.
+		rw := doJSON(t, h, "POST", fmt.Sprintf("/api/single-groups/%d/reset_token", oldG.ID), tok, nil)
+		if rw.Code != 200 {
+			t.Fatalf("reset_token: %d %s", rw.Code, rw.Body.String())
+		}
+		if cc := rw.Header().Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("expected Cache-Control=no-store, got %q", cc)
+		}
+		freshG, err := getGroup(s.db, oldG.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if freshG.Token == oldG.Token || len(freshG.Config.TunnelKey) != 64 || freshG.Config.TunnelKey == oldG.Config.TunnelKey || len(s.hub.endpoints(freshG)) != 0 {
+			t.Fatalf("reset retained old credentials or advertised endpoint: old=%q fresh=%q eps=%d", oldG.Config.TunnelKey, freshG.Config.TunnelKey, len(s.hub.endpoints(freshG)))
+		}
+		hello := proto.Hello{UID: "n1", Hostname: "h1"}
+		if _, _, err := s.hub.registerNode(oldG, oldG.Token, hello, "203.0.113.10", now(), nil); err == nil {
+			t.Fatal("admitted obsolete pending single-end registration")
+		}
+		if _, _, err := s.hub.registerNode(freshG, freshG.Token, hello, "203.0.113.10", now(), nil); err != nil {
+			t.Fatalf("fresh registration failed: %v", err)
+		}
+		if _, err := s.db.Exec(`UPDATE nodes SET tunnel_port=23456 WHERE group_id=? AND uid='n1'`, freshG.ID); err != nil {
+			t.Fatal(err)
+		}
+		if len(s.hub.endpoints(freshG)) != 1 {
+			t.Fatal("fresh single-end registration did not publish endpoint")
+		}
+	})
+
+	t.Run("UserDeleteRollback", func(t *testing.T) {
+		s, h, adminTok, uid, tok, gid := setupCarol(t)
+		if w := doJSON(t, h, "POST", "/api/rules", tok, map[string]any{
+			"in_group": 10, "out_group": gid, "proto": "tcp", "targets": []string{"8.8.8.8:80"},
+		}); w.Code != 200 {
+			t.Fatalf("create rule: %d %s", w.Code, w.Body.String())
+		}
+		if _, err := s.db.Exec(`INSERT INTO traffic_hourly(user_id,hour,up,down,billed) VALUES(?,1,1,1,2)`, uid); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.db.Exec(`CREATE TRIGGER fail_single_cleanup BEFORE DELETE ON traffic_hourly BEGIN SELECT RAISE(ABORT,'fixture'); END`); err != nil {
+			t.Fatal(err)
+		}
+		if dw := doJSON(t, h, "DELETE", fmt.Sprintf("/api/admin/users/%d", uid), adminTok, nil); dw.Code < 400 {
+			t.Fatalf("expected delete to fail under trigger, got %d", dw.Code)
+		}
+		for query, want := range map[string]int{
+			fmt.Sprintf("SELECT COUNT(*) FROM users WHERE id=%d", uid):               1,
+			fmt.Sprintf("SELECT COUNT(*) FROM device_groups WHERE owner_id=%d", uid): 1,
+			fmt.Sprintf("SELECT COUNT(*) FROM nodes WHERE group_id=%d", gid):         1,
+			fmt.Sprintf("SELECT COUNT(*) FROM rules WHERE user_id=%d", uid):          1,
+			fmt.Sprintf("SELECT COUNT(*) FROM traffic_hourly WHERE user_id=%d", uid): 1,
+		} {
+			var got int
+			if err := s.db.QueryRow(query).Scan(&got); err != nil || got != want {
+				t.Fatalf("rollback check %s: got=%d want=%d err=%v", query, got, want, err)
+			}
+		}
+		if _, err := s.db.Exec(`DROP TRIGGER fail_single_cleanup`); err != nil {
+			t.Fatal(err)
+		}
+		if dw := doJSON(t, h, "DELETE", fmt.Sprintf("/api/admin/users/%d", uid), adminTok, nil); dw.Code != 200 {
+			t.Fatalf("delete user after dropping trigger: %d %s", dw.Code, dw.Body.String())
+		}
+		for query := range map[string]bool{
+			fmt.Sprintf("SELECT COUNT(*) FROM users WHERE id=%d", uid):               true,
+			fmt.Sprintf("SELECT COUNT(*) FROM device_groups WHERE owner_id=%d", uid): true,
+			fmt.Sprintf("SELECT COUNT(*) FROM nodes WHERE group_id=%d", gid):         true,
+			fmt.Sprintf("SELECT COUNT(*) FROM rules WHERE user_id=%d", uid):          true,
+			fmt.Sprintf("SELECT COUNT(*) FROM traffic_hourly WHERE user_id=%d", uid): true,
+		} {
+			var got int
+			if err := s.db.QueryRow(query).Scan(&got); err != nil || got != 0 {
+				t.Fatalf("cleanup check %s: got=%d err=%v", query, got, err)
+			}
+		}
+	})
+}

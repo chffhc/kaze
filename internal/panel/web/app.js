@@ -857,6 +857,7 @@ const SingleEndPage = {
       if (g) {
         f.id = g.id; f.name = g.name; f.note = g.note || '';
         f.config = Object.assign(f.config, JSON.parse(JSON.stringify(g.config)));
+        f.originalConfig = { ...g.config };
       }
       form.value = f;
     }
@@ -873,6 +874,16 @@ const SingleEndPage = {
       else {
         cfg = Object.assign({}, f.config);
         for (const k of ['mux_conns', 'tunnel_port', 'connect_port', 'max_fail', 'fail_timeout']) cfg[k] = Number(cfg[k]) || 0;
+      }
+      if (f.id) {
+        cfg = { ...cfg };
+        const orig = f.originalConfig || {};
+        if (cfg.tunnel_key === orig.tunnel_key) delete cfg.tunnel_key;
+        for (const [cert, key] of [['cert_pem', 'key_pem'], ['rev_cert_pem', 'rev_key_pem']]) {
+          if (cfg[cert] === orig[cert] && cfg[key] === orig[key]) {
+            delete cfg[cert]; delete cfg[key];
+          }
+        }
       }
       const res = await run(() => f.id ? api('PUT', '/api/single-groups/' + f.id, { name: f.name, note: f.note, config: cfg })
         : api('POST', '/api/single-groups', { name: f.name, note: f.note, config: cfg }), f.id ? '自备单端组已保存' : null);
@@ -893,7 +904,7 @@ const SingleEndPage = {
       toast('自备单端组已删除'); load(); refreshUser().catch(() => {});
     }
     async function resetToken() {
-      if (!confirm('重置后已对接机器会断开,需要重新运行对接命令。继续?')) return;
+      if (!confirm('重置后将撤回该单端组已登记的节点地址、断开已对接机器并更换隧道密钥,需要用新命令重新对接。继续?')) return;
       const r = await run(() => api('POST', '/api/single-groups/' + install.value.id + '/reset_token'), '令牌已重置');
       if (r) { install.value = Object.assign({}, install.value, r); load(); }
     }
